@@ -15,6 +15,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.function.Function;
 
 /** In-memory SQL execution with an explicit exact DECIMAL boundary. */
 final class SqlAnalytics {
@@ -39,10 +40,16 @@ final class SqlAnalytics {
     }
 
     static int scale(List<OrdersDataset.Order> orders) throws IOException {
+        return scale(orders, OrdersDataset.Order::amount);
+    }
+
+    static <T> int scale(List<T> records, Function<T, String> amountOf) throws IOException {
         BigInteger scale = BigInteger.ZERO;
         BigInteger integerDigits = BigInteger.ZERO;
-        for (var order : orders) {
-            DecimalShape shape = shape(order.amount());
+        for (T record : records) {
+            String amount = amountOf.apply(record);
+            if (amount == null) continue;
+            DecimalShape shape = shape(amount);
             scale = scale.max(shape.scale());
             integerDigits = integerDigits.max(BigInteger.valueOf(shape.precision()).subtract(shape.scale()));
         }
