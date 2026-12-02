@@ -36,6 +36,15 @@ final class SalesProfileAnalytics {
     private SalesProfileAnalytics() {}
 
     static Result run(List<OrdersDataset.Order> orders, Path stage) throws IOException, SQLException {
+        return run(orders, stage, true);
+    }
+
+    static Result concentration(List<OrdersDataset.Order> orders, Path stage) throws IOException, SQLException {
+        return run(orders, stage, false);
+    }
+
+    private static Result run(List<OrdersDataset.Order> orders, Path stage, boolean includeIntervals)
+            throws IOException, SQLException {
         List<OrdersDataset.Order> sales = orders.stream().filter(order -> order.kind().equals("sale")).toList();
         int scale = SqlAnalytics.scale(sales);
         Path spill = Files.createDirectory(stage.resolve("duckdb-temp"));
@@ -53,8 +62,8 @@ final class SalesProfileAnalytics {
             }
             loadSales(connection, sales, scale);
             Map<String, String> hashes = new LinkedHashMap<>();
-            long intervals = writeArtifact(connection, stage, "purchase_intervals", hashes,
-                    SalesProfileAnalytics::writeIntervals);
+            long intervals = includeIntervals ? writeArtifact(connection, stage, "purchase_intervals", hashes,
+                    SalesProfileAnalytics::writeIntervals) : 0;
             long concentration = writeArtifact(connection, stage, "sales_concentration", hashes,
                     (rows, writer) -> writeConcentration(rows, writer, scale));
             connection.commit();

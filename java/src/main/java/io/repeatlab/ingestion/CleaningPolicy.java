@@ -61,6 +61,7 @@ final class CleaningPolicy {
         return Json.hashText(value.append("]}").toString());
     }
     boolean service(String code) { return serviceIndex.contains(code); }
+    int serviceCodeCount() { return serviceCodes.size(); }
 
     static boolean missing(String text) {
         return text == null || text.codePoints().allMatch(c ->
