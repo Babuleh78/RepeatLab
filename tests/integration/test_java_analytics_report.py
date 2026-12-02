@@ -147,6 +147,17 @@ def test_period_filter_precedes_invoice_checks_and_report_reconciles(tmp_path: P
     assert card["retrieved_on"] == RETRIEVED
     assert card["source_sha256"] == sha256(tmp_path / WORKBOOK)
     assert (card["observed_from"], card["observed_until"]) == (FROM, UNTIL)
+    (sheet,) = card["workbook"]["sheets"]
+    assert set(sheet) == {
+        "index",
+        "physical_rows",
+        "data_rows",
+        "header_rows",
+        "empty_rows",
+        "absent_rows",
+        "schema",
+    }
+    assert (sheet["index"], sheet["data_rows"], sheet["header_rows"]) == (1, 12, 1)
     counts = card["counts"]
     expected = {
         "source_data_rows": 12,
@@ -183,8 +194,8 @@ def test_period_filter_precedes_invoice_checks_and_report_reconciles(tmp_path: P
         assert "11,335 / 13,335" in " ".join(row)
         assert "11,335 / 33,335" in " ".join(row)
 
-    content = (first / "report.html").read_bytes() + (first / "data_card.json").read_bytes()
-    for marker in (INVOICE, STOCK, BUYER, WORKBOOK, tmp_path.name):
+    content = b"\n".join((first / artifact).read_bytes() for artifact in sorted(PUBLISHED))
+    for marker in (INVOICE, STOCK, BUYER, WORKBOOK, tmp_path.name, "SERVICE"):
         assert marker.encode() not in content
     manifest = document(first / "manifest.json")
     assert manifest["artifacts"] == {
