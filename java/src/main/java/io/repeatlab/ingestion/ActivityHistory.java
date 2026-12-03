@@ -23,8 +23,7 @@ record ActivityHistory(List<Purchase> purchases, List<Integer> completeWindows,
         ledger.classify(raw, normalizer, policy, ExactEventTime.of(from), end);
         Map<String, Purchase> eligible = ledger.select(end);
 
-        long coveredDays = ChronoUnit.DAYS.between(from, cutoff);
-        List<Integer> complete = WINDOWS.stream().filter(days -> days <= coveredDays).toList();
+        List<Integer> complete = completeWindows(from, cutoff);
         int longest = complete.isEmpty() ? 0 : complete.getLast();
         long digitLimit = ActivityAmount.digitLimit();
         if (eligible.values().stream().anyMatch(p -> p.firstWindowDays() <= longest)) {
@@ -43,6 +42,25 @@ record ActivityHistory(List<Purchase> purchases, List<Integer> completeWindows,
         }
         return new ActivityHistory(List.copyOf(eligible.values()), complete,
                 ledger.undated, ledger.missingInvoice, ledger.quarantined);
+    }
+
+    static List<Integer> completeWindows(LocalDateTime from, LocalDateTime cutoff) {
+        long coveredDays = ChronoUnit.DAYS.between(from, cutoff);
+        return WINDOWS.stream().filter(days -> days <= coveredDays).toList();
+    }
+
+    // Called with a valid invoice observed strictly before cutoff.
+    static Purchase purchaseAt(InvoiceState invoice, ExactEventTime cutoff) {
+        if (!invoice.hasProduct || invoice.customer == null || !"sale".equals(invoice.kind)) return null;
+        int dateDifference = Math.toIntExact(cutoff.date().toEpochDay() - invoice.time.date().toEpochDay());
+        int timeDifference = cutoff.secondsOfDay().compareTo(invoice.time.secondsOfDay());
+        int fullDays = dateDifference - (timeDifference < 0 ? 1 : 0);
+        // Compare exact instants before flooring recency; the window includes its left endpoint.
+        int ceilingDays = dateDifference + (timeDifference > 0 ? 1 : 0);
+        for (int days : WINDOWS) {
+            if (ceilingDays <= days) return new Purchase(invoice.customer, fullDays, days, null);
+        }
+        return null;
     }
 
     private static final class Ledger {
@@ -67,19 +85,8 @@ record ActivityHistory(List<Purchase> purchases, List<Integer> completeWindows,
             for (var entry : invoices.entrySet()) {
                 InvoiceState invoice = entry.getValue();
                 if (invoice.invalid || !invoice.conflicts.isEmpty()) { quarantined++; continue; }
-                if (!invoice.hasProduct || invoice.customer == null || !"sale".equals(invoice.kind)) continue;
-
-                int dateDifference = Math.toIntExact(cutoff.date().toEpochDay() - invoice.time.date().toEpochDay());
-                int timeDifference = cutoff.secondsOfDay().compareTo(invoice.time.secondsOfDay());
-                int fullDays = dateDifference - (timeDifference < 0 ? 1 : 0);
-                // Compare exact instants before flooring recency; the window includes its left endpoint.
-                int ceilingDays = dateDifference + (timeDifference > 0 ? 1 : 0);
-                for (int days : WINDOWS) {
-                    if (ceilingDays <= days) {
-                        eligible.put(entry.getKey(), new Purchase(invoice.customer, fullDays, days, null));
-                        break;
-                    }
-                }
+                Purchase purchase = purchaseAt(invoice, cutoff);
+                if (purchase != null) eligible.put(entry.getKey(), purchase);
             }
             invoices.clear();
             return eligible;
