@@ -178,6 +178,17 @@ final class RawDataset {
                 "date_system", dateSystem, "artifacts", manifest.get("artifacts"));
     }
 
+    Map<String, Object> reportProfile() throws IOException {
+        List<Map<String, Object>> profile = new ArrayList<>();
+        for (SheetState sheet : sheets) {
+            profile.add(Json.object("index", sheet.index, "physical_rows", sheet.physical,
+                    "data_rows", sheet.data, "header_rows", sheet.headers, "empty_rows", sheet.empty,
+                    "absent_rows", sheet.absent, "schema", sheet.metadata.get("schema")));
+        }
+        return Json.object("date_system", dateSystem, "sheet_count", sheets.size(), "sheets", profile,
+                "source_date_range", StrictJson.read(snapshot.resolve("audit.json")).get("date_range"));
+    }
+
     void releaseSnapshot() throws IOException {
         for (String name : List.of("raw_transactions.jsonl", "issues.jsonl", "audit.json", "manifest.json"))
             Files.delete(snapshot.resolve(name));
