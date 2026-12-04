@@ -24,12 +24,16 @@ final class ActivityAnalytics {
     private ActivityAnalytics() {}
 
     static Result run(ActivityHistory history, LocalDateTime cutoff, Path stage) throws IOException, SQLException {
-        var purchases = history.purchases();
+        return run(history.purchases(), history.completeWindows(), cutoff, stage);
+    }
+
+    static Result run(List<ActivityHistory.Purchase> purchases, List<Integer> completeWindows,
+                      LocalDateTime cutoff, Path stage) throws IOException, SQLException {
         int scale = SqlAnalytics.scale(purchases, p -> p.amount() == null ? null : p.amount().toString());
         Path spill = Files.createDirectory(stage.resolve("duckdb-temp"));
         try (Connection connection = DuckDbReports.connect(spill)) {
             String engine = DuckDbReports.version(connection);
-            load(connection, purchases, scale, history.completeWindows().stream().mapToInt(Integer::intValue).max().orElse(0));
+            load(connection, purchases, scale, completeWindows.stream().mapToInt(Integer::intValue).max().orElse(0));
             Map<String, String> hashes = new LinkedHashMap<>();
             long rows = DuckDbReports.writeRows(connection, stage, "activity_features", hashes,
                     row -> encode(row, scale), cutoff);
