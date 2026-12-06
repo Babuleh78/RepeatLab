@@ -14,10 +14,11 @@ from repeatlab._artifacts import open_artifact
 from repeatlab.cleaning import _identifier, _integer, _object, _pairs, _require, _text
 
 _WINDOWS = (7, 30, 90, 180)
-_FEATURES = [
+FEATURE_NAMES = (
     "recency_days",
     *(f"{name}_{w}d" for w in _WINDOWS for name in ("order_count", "sales_amount")),
-]
+)
+type FeatureVector = tuple[float | None, ...]
 _KEY = {"snapshot_time", "customer_id"}
 _QUALITY = (
     "undated_rows",
@@ -53,6 +54,13 @@ class DevelopmentDataset:
     folds: tuple[Fold, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class FitFold:
+    baseline: Fold
+    training: Iterator[tuple[FeatureVector, int]]
+    validation: dict[str, FeatureVector]
+
+
 @dataclass(slots=True)
 class _Snapshot:
     end: str
@@ -63,6 +71,7 @@ class _Snapshot:
     audit: dict[str, Any]
     recency: dict[str, int] = field(default_factory=dict)
     labels: dict[str, int | None] = field(default_factory=dict)
+    vectors: dict[str, FeatureVector] = field(default_factory=dict)
     positives: int = 0
 
 
@@ -144,7 +153,7 @@ def _snapshots(
         and manifest["policy_version"] == "event-time-v1"
         and _integer(manifest["lookback_days"]) == 180
         and _integer(manifest["horizon_days"]) == 30
-        and manifest["feature_allowlist"] == _FEATURES,
+        and manifest["feature_allowlist"] == list(FEATURE_NAMES),
         "invalid development contract",
     )
     calendar = _object(
@@ -237,12 +246,20 @@ def _feature(row: dict[str, Any], snap: _Snapshot) -> int:
     return recency
 
 
-def _read_observations(source: Path, snapshots: dict[str, _Snapshot]) -> None:
-    for row in _rows(source / "features.jsonl", _KEY | set(_FEATURES)):
-        snap = snapshots[_text(row["snapshot_time"])]
+def _read_observations(
+    source: Path, snapshots: dict[str, _Snapshot], model_dates: set[str]
+) -> None:
+    for row in _rows(source / "features.jsonl", _KEY | set(FEATURE_NAMES)):
+        time = _text(row["snapshot_time"])
+        snap = snapshots[time]
         customer = _identifier(row["customer_id"])
         _require(customer not in snap.recency, "duplicate feature key")
         snap.recency[customer] = _feature(row, snap)
+        if time in model_dates:
+            # Convert validated decimal strings in their original monetary units.
+            snap.vectors[customer] = tuple(
+                None if row[name] is None else float(row[name]) for name in FEATURE_NAMES
+            )
     for row in _rows(source / "labels.jsonl", _KEY | {"label_end", "status", "label"}):
         snap = snapshots[_text(row["snapshot_time"])]
         customer = _identifier(row["customer_id"])
@@ -312,11 +329,15 @@ def _verify_assignments(
     return totals
 
 
-def _read(source: Path) -> DevelopmentDataset:
+def _read(source: Path, model_rows: bool) -> tuple[dict[str, _Snapshot], list[tuple[Fold, int]]]:
     manifest = _document(source / "manifest.json")
     audit = _object(_document(source / "audit.json"), {"schema_version", "snapshots", "folds"})
     snapshots, cutoffs = _snapshots(manifest, audit)
-    _read_observations(source, snapshots)
+    model_dates: set[str] = set()
+    if model_rows:
+        model_dates.update(t for t in cutoffs if snapshots[t].complete)
+        model_dates.update(t for t, snap in snapshots.items() if snap.end <= cutoffs[-1])
+    _read_observations(source, snapshots, model_dates)
     actual = _verify_assignments(source, snapshots, cutoffs)
     records = _indexed(
         audit["folds"],
@@ -348,14 +369,40 @@ def _read(source: Path) -> DevelopmentDataset:
             and _integer(record["immature_train_rows"]) == immature,
             "inconsistent fold counts or missing assignments",
         )
-        folds.append(Fold(cutoff, train_rows, positives[mature], features, labels))
-    return DevelopmentDataset(tuple(folds))
+        fold = Fold(cutoff, train_rows, positives[mature], features, labels)
+        folds.append((fold, mature))
+    return snapshots, folds
 
 
-def read_development_dataset(source: Path) -> DevelopmentDataset:
-    """Read the fixed files copied and hash-verified by the Java coordinator."""
+def _verified(
+    source: Path, *, model_rows: bool
+) -> tuple[dict[str, _Snapshot], list[tuple[Fold, int]]]:
     try:
-        return _read(source)
+        return _read(source, model_rows)
     except (ValueError, KeyError, OSError, OverflowError, RecursionError):
         # Parser and filesystem exceptions can carry customer values or operator paths.
         raise ValueError("Invalid development dataset") from None
+
+
+def read_development_dataset(source: Path) -> DevelopmentDataset:
+    """Read baseline inputs without materializing the training feature table."""
+    _, windows = _verified(source, model_rows=False)
+    return DevelopmentDataset(tuple(fold for fold, _mature in windows))
+
+
+def _training(snapshots: tuple[_Snapshot, ...]) -> Iterator[tuple[FeatureVector, int]]:
+    for snap in snapshots:
+        for customer, vector in snap.vectors.items():
+            label = snap.labels[customer]
+            assert label is not None  # The entire snapshot's horizon ended by the cutoff.
+            yield vector, label
+
+
+def read_model_folds(source: Path) -> Iterator[FitFold]:
+    """Verify all assignments, then expose one mature training prefix at a time."""
+    snapshots, windows = _verified(source, model_rows=True)
+    ordered = tuple(snapshots.values())
+    for snap in ordered:
+        snap.vectors = dict(sorted(snap.vectors.items()))
+    for fold, mature in windows:
+        yield FitFold(fold, _training(ordered[:mature]), snapshots[fold.cutoff].vectors.copy())

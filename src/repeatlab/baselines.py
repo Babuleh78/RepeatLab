@@ -2,7 +2,7 @@
 
 import json
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from importlib.metadata import version
@@ -116,13 +116,10 @@ def _top_groups(
 
 
 def _evaluate(
-    model: str, predictions: list[Prediction], labels: dict[str, int], no_training: bool
+    model: str, predictions: list[Prediction], labels: dict[str, int], unavailable: str | None
 ) -> ModelReport:
-    unavailable = None
     if not labels:
         unavailable = "empty_validation"
-    elif model == "B0" and no_training:
-        unavailable = "empty_training"
     positives = sum(labels.values())
     groups = _top_groups(predictions, labels, positives, unavailable)
     if unavailable is not None:
@@ -142,7 +139,7 @@ def _evaluate(
         if 0 < positives < len(y)
         else Metric(None, "one_class")
     )
-    if model == "B0":
+    if model in ("B0", "B2"):
         loss = Metric(float(log_loss(y, scores, labels=[0, 1])))
         brier = Metric(float(brier_score_loss(y, scores, pos_label=1)))
     else:
@@ -158,26 +155,33 @@ def _json_line(value: object) -> bytes:
     return (json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n").encode()
 
 
+def _write_predictions(
+    writer: BinaryIO, predictions: list[Prediction], cutoff: str, model: str
+) -> None:
+    for prediction in predictions:
+        writer.write(
+            _json_line(
+                {
+                    "customer_id": prediction.customer_id,
+                    "snapshot_time": cutoff,
+                    "horizon_days": 30,
+                    "training_cutoff": cutoff,
+                    "model_version": model,
+                    "score": prediction.score,
+                    "p_purchase": prediction.p_purchase,
+                }
+            )
+        )
+
+
 def _run_fold(fold: Fold, writer: BinaryIO) -> FoldReport:
     prevalence = fold.train_positives / fold.train_rows if fold.train_rows else None
     models = {}
     for model in MODELS:
         predictions = _predictions(model, fold.validation_features, prevalence)
-        for prediction in predictions:
-            writer.write(
-                _json_line(
-                    {
-                        "customer_id": prediction.customer_id,
-                        "snapshot_time": fold.cutoff,
-                        "horizon_days": 30,
-                        "training_cutoff": fold.cutoff,
-                        "model_version": model,
-                        "score": prediction.score,
-                        "p_purchase": prediction.p_purchase,
-                    }
-                )
-            )
-        models[model] = _evaluate(model, predictions, fold.validation_labels, fold.train_rows == 0)
+        _write_predictions(writer, predictions, fold.cutoff, model)
+        unavailable = "empty_training" if model == "B0" and fold.train_rows == 0 else None
+        models[model] = _evaluate(model, predictions, fold.validation_labels, unavailable)
     rows = len(fold.validation_labels)
     observed = sum(fold.validation_labels.values())
     return FoldReport(
@@ -200,9 +204,9 @@ def _mean(values: Iterable[Metric], total: int) -> dict[str, float | int | None]
     }
 
 
-def _macro(folds: Sequence[FoldReport]) -> dict[str, object]:
+def _macro(folds: Sequence[FoldReport], models: Sequence[str] = MODELS) -> dict[str, object]:
     macro: dict[str, object] = {}
-    for model in MODELS:
+    for model in models:
         reports = [f.models[model] for f in folds]
         metrics = {key: _mean((r.metrics[key] for r in reports), len(folds)) for key in METRICS}
         top = [
@@ -217,22 +221,16 @@ def _macro(folds: Sequence[FoldReport]) -> dict[str, object]:
     return macro
 
 
-def write_baselines(source: Path, output: Path) -> None:
+def _write_evaluation(
+    source: Path, output: Path, evaluate: Callable[[Path, BinaryIO], dict[str, object]]
+) -> None:
     if output.resolve().is_relative_to(source.resolve()):
         raise ValueError("Output overlaps the input dataset")
     manifest_hash = _file_sha256(source / "manifest.json")
-    dataset = read_development_dataset(source)
     created = _CreatedFiles()
     try:
         with created.create(output / "predictions.jsonl") as stream:
-            folds = [_run_fold(fold, stream) for fold in dataset.folds]
-        metrics = {
-            "schema": "repeatlab-baseline-metrics",
-            "schema_version": 1,
-            "sklearn_version": version("scikit-learn"),
-            "folds": [asdict(f) for f in folds],
-            "macro": _macro(folds),
-        }
+            metrics = evaluate(source, stream)
         with created.create(output / "metrics.json") as stream:
             stream.write(_json_line(metrics))
         if manifest_hash != _file_sha256(source / "manifest.json"):
@@ -251,6 +249,22 @@ def write_baselines(source: Path, output: Path) -> None:
     except BaseException:
         created.discard()
         raise
+
+
+def _baseline_metrics(source: Path, stream: BinaryIO) -> dict[str, object]:
+    dataset = read_development_dataset(source)
+    folds = [_run_fold(fold, stream) for fold in dataset.folds]
+    return {
+        "schema": "repeatlab-baseline-metrics",
+        "schema_version": 1,
+        "sklearn_version": version("scikit-learn"),
+        "folds": [asdict(f) for f in folds],
+        "macro": _macro(folds),
+    }
+
+
+def write_baselines(source: Path, output: Path) -> None:
+    _write_evaluation(source, output, _baseline_metrics)
 
 
 def main(arguments: list[str] | None = None) -> int:
