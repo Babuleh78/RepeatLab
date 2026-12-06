@@ -17,7 +17,7 @@ import java.util.Set;
 
 final class DevelopmentDatasetCommand {
     private static final Set<String> OPTIONS = Set.of("--input", "--config", "--calendar", "--output");
-    private static final List<String> ARTIFACTS =
+    static final List<String> ARTIFACTS =
             List.of("features.jsonl", "labels.jsonl", "split_manifest.jsonl", "audit.json");
 
     private DevelopmentDatasetCommand() {}

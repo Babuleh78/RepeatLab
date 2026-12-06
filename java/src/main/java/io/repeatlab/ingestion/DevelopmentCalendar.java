@@ -17,7 +17,10 @@ record DevelopmentCalendar(LocalDateTime from, LocalDateTime until, List<LocalDa
     static final int HORIZON_DAYS = 30;
 
     static DevelopmentCalendar read(Path path) throws IOException {
-        JsonNode node = StrictJson.read(path.toRealPath());
+        return parse(StrictJson.read(path.toRealPath()));
+    }
+
+    static DevelopmentCalendar parse(JsonNode node) throws IOException {
         StrictJson.keys(node, "schema_version", "observed_from", "observed_until", "snapshot_times", "validation_times");
         StrictJson.version(node);
         LocalDateTime from = time(node.get("observed_from")), until = time(node.get("observed_until"));
