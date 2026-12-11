@@ -139,7 +139,7 @@ def _evaluate(
         if 0 < positives < len(y)
         else Metric(None, "one_class")
     )
-    if model in ("B0", "B2"):
+    if model in ("B0", "B2", "B3"):
         loss = Metric(float(log_loss(y, scores, labels=[0, 1])))
         brier = Metric(float(brier_score_loss(y, scores, pos_label=1)))
     else:
@@ -222,7 +222,11 @@ def _macro(folds: Sequence[FoldReport], models: Sequence[str] = MODELS) -> dict[
 
 
 def _write_evaluation(
-    source: Path, output: Path, evaluate: Callable[[Path, BinaryIO], dict[str, object]]
+    source: Path,
+    output: Path,
+    evaluate: Callable[[Path, BinaryIO], dict[str, object]],
+    *,
+    resources: Callable[[], dict[str, object]] | None = None,
 ) -> None:
     if output.resolve().is_relative_to(source.resolve()):
         raise ValueError("Output overlaps the input dataset")
@@ -233,6 +237,11 @@ def _write_evaluation(
             metrics = evaluate(source, stream)
         with created.create(output / "metrics.json") as stream:
             stream.write(_json_line(metrics))
+        artifacts = ["predictions.jsonl", "metrics.json"]
+        if resources is not None:
+            with created.create(output / "resources.json") as stream:
+                stream.write(_json_line(resources()))
+            artifacts.append("resources.json")
         if manifest_hash != _file_sha256(source / "manifest.json"):
             raise ValueError("Input manifest changed")
         created.write_json(
@@ -240,10 +249,7 @@ def _write_evaluation(
             {
                 "protocol_version": 1,
                 "input_manifest_sha256": manifest_hash,
-                "artifacts": {
-                    name: _file_sha256(output / name)
-                    for name in ("predictions.jsonl", "metrics.json")
-                },
+                "artifacts": {name: _file_sha256(output / name) for name in artifacts},
             },
         )
     except BaseException:

@@ -21,6 +21,7 @@ public final class Main {
                    java -jar repeatlab-data.jar development-dataset --input <ingest-dir> --config <json> --calendar <json> --output <new-directory>
                    java -jar repeatlab-data.jar purchase-baselines --input <development-dir> --python <python-executable> --output <new-directory>
                    java -jar repeatlab-data.jar purchase-models --input <development-dir> --python <python-executable> --output <new-directory>
+                   java -jar repeatlab-data.jar purchase-boosting --input <development-dir> --python <python-executable> --output <new-directory>
                    java -jar repeatlab-data.jar analytics-report --input <ingest-dir> --config <json> --observed-from <timestamp> --observed-until <timestamp> --source synthetic|uci-online-retail-ii --retrieved-on <YYYY-MM-DD> --output <new-directory>
                    java -jar repeatlab-data.jar analyze --input <clean-dir> --python <python-executable> --output <new-directory>
                    java -jar repeatlab-data.jar duplicate-sensitivity --input <clean-dir> --python <python-executable> --output <new-directory>
