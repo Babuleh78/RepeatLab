@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Reproducible repeat-purchase research laboratory"
 readme = "README.md"
 requires-python = "==3.12.*"
-dependencies = ["scikit-learn==1.9.1"]
+dependencies = ["numpy==2.5.5", "scikit-learn==1.9.1"]
 
 [build-system]
 requires = ["uv_build==0.13.5"]

@@ -13,17 +13,38 @@ import java.time.Instant;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-final class PurchaseBaselinesCommand {
+enum PurchaseEvaluationCommand {
+    BASELINES("purchase-baselines", "repeatlab.baselines", "repeatlab-baseline-metrics", List.of("B0", "B1")),
+    MODELS("purchase-models", "repeatlab.purchase_models", "repeatlab-purchase-model-metrics", List.of("B0", "B1", "B2"));
+
     private static final List<String> ARTIFACTS = List.of("predictions.jsonl", "metrics.json");
     private static final Set<String> OPTIONS = Set.of("--input", "--output", "--python");
     private static final String SKLEARN = "1.9.1";
 
-    private PurchaseBaselinesCommand() {}
+    private final String command;
+    private final String module;
+    private final String metricsSchema;
+    private final List<String> models;
+    private final String failureCode;
 
-    static int run(String[] args, PrintStream out, PrintStream err) {
+    PurchaseEvaluationCommand(String command, String module, String metricsSchema, List<String> models) {
+        this.command = command;
+        this.module = module;
+        this.metricsSchema = metricsSchema;
+        this.models = models;
+        this.failureCode = command.replace('-', '_').toUpperCase(Locale.ROOT) + "_FAILED";
+    }
+
+    static PurchaseEvaluationCommand named(String name) {
+        for (var evaluation : values()) if (evaluation.command.equals(name)) return evaluation;
+        return null;
+    }
+
+    int run(String[] args, PrintStream out, PrintStream err) {
         if (args.length != 1 + 2 * OPTIONS.size()) return 64;
         Map<String, Path> paths = new HashMap<>();
         try {
@@ -47,16 +68,18 @@ final class PurchaseBaselinesCommand {
 
             phase = "evaluation";
             Path worker = Files.createDirectory(stage.resolve("worker"));
-            int code = WorkerProcess.run(List.of(paths.get("--python").toString(), "-I", "-m", "repeatlab.baselines",
+            int code = WorkerProcess.run(List.of(paths.get("--python").toString(), "-I", "-m", module,
                     "--input", snapshot.toString(), "--output", worker.toString()), stage);
+            if (this == MODELS && code == 3)
+                throw new DiagnosticFailure("B2 fit did not converge or produced invalid probabilities");
             StrictJson.require(code == 0, "Baseline worker failed: " + code);
             development.verify(snapshot);
             Map<String, String> hashes = collect(worker, stage, development);
 
             phase = "publication";
-            var manifest = Json.object("schema", "repeatlab-purchase-baselines", "schema_version", 1,
-                    "policy_version", "purchase-baselines-v1", "status", "completed",
-                    "data_status", development.dataStatus(), "models", List.of("B0", "B1"), "horizon_days", 30,
+            var manifest = Json.object("schema", "repeatlab-" + command, "schema_version", 1,
+                    "policy_version", command + "-v1", "status", "completed",
+                    "data_status", development.dataStatus(), "models", models, "horizon_days", 30,
                     "ranking_percentages", List.of(5, 10, 20), "tie_break", "sha256-utf8-then-id",
                     "input", Json.object("manifest_sha256", development.manifestHash(), "artifacts", development.artifacts()),
                     "engine", Json.object("name", "scikit-learn", "version", SKLEARN), "artifacts", hashes);
@@ -66,18 +89,18 @@ final class PurchaseBaselinesCommand {
             out.println("Completed: " + development.calendar().validations().size() + " validation dates");
             return development.dataStatus().equals("quarantined") ? 2 : 0;
         } catch (Exception | LinkageError failure) {
-            var fatal = Json.object("schema_version", 1, "status", "failed", "code", "PURCHASE_BASELINES_FAILED",
+            var fatal = Json.object("schema_version", 1, "status", "failed", "code", failureCode,
                     "stage", phase, "error_type", failure.getClass().getSimpleName(), "message", DiagnosticFailure.describe(failure));
             try {
                 err.println(Json.encode(fatal));
                 if (transaction != null) transaction.failed(fatal);
-            } catch (IOException diagnosticFailure) { err.println("PURCHASE_BASELINES_FAILED: cleanup or diagnostics incomplete"); }
+            } catch (IOException diagnosticFailure) { err.println(failureCode + ": cleanup or diagnostics incomplete"); }
             if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
             return 1;
         }
     }
 
-    private static Map<String, String> collect(Path worker, Path stage, DevelopmentInput development) throws IOException {
+    private Map<String, String> collect(Path worker, Path stage, DevelopmentInput development) throws IOException {
         StrictJson.require(Files.isDirectory(worker, LinkOption.NOFOLLOW_LINKS), "Invalid worker output directory");
         byte[] bytes;
         try (var stream = ArtifactFiles.open(worker.resolve("receipt.json"))) { bytes = stream.readNBytes(1025); }
@@ -97,17 +120,24 @@ final class PurchaseBaselinesCommand {
             hashes.put(name, expected);
         }
         JsonNode metrics = StrictJson.read(stage.resolve("metrics.json"));
-        StrictJson.keys(metrics, "schema", "schema_version", "sklearn_version", "folds", "macro");
+        if (this == MODELS) {
+            StrictJson.keys(metrics, "schema", "schema_version", "sklearn_version", "folds", "macro", "model_config", "paired_ap");
+            StrictJson.keys(metrics.get("paired_ap"), "B2-B0", "B2-B1");
+            StrictJson.require(metrics.get("model_config").isObject(), "Missing model configuration");
+        } else {
+            StrictJson.keys(metrics, "schema", "schema_version", "sklearn_version", "folds", "macro");
+        }
         StrictJson.version(metrics);
-        OrdersDataset.equalText(metrics, "schema", "repeatlab-baseline-metrics");
+        OrdersDataset.equalText(metrics, "schema", metricsSchema);
         OrdersDataset.equalText(metrics, "sklearn_version", SKLEARN);
-        StrictJson.keys(metrics.get("macro"), "B0", "B1");
+        String[] modelNames = models.toArray(String[]::new);
+        StrictJson.keys(metrics.get("macro"), modelNames);
         var dates = development.calendar().validations();
         JsonNode folds = metrics.get("folds");
         StrictJson.require(folds.isArray() && folds.size() == dates.size(), "Invalid evaluation fold count");
         for (int i = 0; i < dates.size(); i++) {
             OrdersDataset.equalText(folds.get(i), "fold_id", DevelopmentCalendar.format(dates.get(i)));
-            StrictJson.keys(folds.get(i).get("models"), "B0", "B1");
+            StrictJson.keys(folds.get(i).get("models"), modelNames);
         }
         return hashes;
     }
