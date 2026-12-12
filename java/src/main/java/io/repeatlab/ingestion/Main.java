@@ -23,6 +23,7 @@ public final class Main {
                    java -jar repeatlab-data.jar purchase-models --input <development-dir> --python <python-executable> --output <new-directory>
                    java -jar repeatlab-data.jar purchase-boosting --input <development-dir> --python <python-executable> --output <new-directory>
                    java -jar repeatlab-data.jar purchase-calibration --input <development-dir> --calibration-time <timestamp> --python <python-executable> --output <new-directory>
+                   java -jar repeatlab-data.jar purchase-segments --input <development-dir> --boosting <boosting-dir> --calibration <calibration-dir> --reference-time <timestamp> --python <python-executable> --output <new-directory>
                    java -jar repeatlab-data.jar analytics-report --input <ingest-dir> --config <json> --observed-from <timestamp> --observed-until <timestamp> --source synthetic|uci-online-retail-ii --retrieved-on <YYYY-MM-DD> --output <new-directory>
                    java -jar repeatlab-data.jar analyze --input <clean-dir> --python <python-executable> --output <new-directory>
                    java -jar repeatlab-data.jar duplicate-sensitivity --input <clean-dir> --python <python-executable> --output <new-directory>
@@ -41,6 +42,11 @@ public final class Main {
 
     public static int run(String[] args, PrintStream out, PrintStream err) {
         if (args.length == 1 && args[0].equals("--help")) { out.print(HELP); return 0; }
+        if (args.length > 0 && args[0].equals("purchase-segments")) {
+            int result = PurchaseSegmentsCommand.run(args, out, err);
+            if (result == 64) err.print(HELP);
+            return result;
+        }
         var evaluation = args.length == 0 ? null : PurchaseEvaluationCommand.named(args[0]);
         if (evaluation != null) {
             int result = evaluation.run(args, out, err);

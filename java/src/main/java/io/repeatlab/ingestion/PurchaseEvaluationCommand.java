@@ -101,13 +101,7 @@ enum PurchaseEvaluationCommand {
             Evaluation result = collect(worker, stage, development, calibration);
 
             phase = "publication";
-            var manifest = Json.object("schema", "repeatlab-" + command, "schema_version", 1,
-                    "policy_version", command + "-v1", "status", "completed",
-                    "data_status", development.dataStatus(), "models", models, "horizon_days", 30,
-                    "ranking_percentages", List.of(5, 10, 20), "tie_break", "sha256-utf8-then-id",
-                    "input", Json.object("manifest_sha256", development.manifestHash(), "artifacts", development.artifacts()),
-                    "engine", Json.object("name", "scikit-learn", "version", SKLEARN), "artifacts", result.hashes());
-            if (calibration != null) manifest.put("calibration_time", DevelopmentCalendar.format(calibration));
+            var manifest = manifest(development, result.hashes(), calibration);
             var run = Json.object("schema_version", 1, "status", "execution_finished", "started_at", started.toString(),
                     "finished_at", Instant.now().toString(), "java_version", System.getProperty("java.version"));
             if (result.resources() != null) run.put("resources", result.resources());
@@ -126,15 +120,22 @@ enum PurchaseEvaluationCommand {
         }
     }
 
+    Map<String, Object> manifest(DevelopmentInput development, Map<String, String> hashes, LocalDateTime calibration) {
+        var result = Json.object("schema", "repeatlab-" + command, "schema_version", 1,
+                "policy_version", command + "-v1", "status", "completed",
+                "data_status", development.dataStatus(), "models", models, "horizon_days", 30,
+                "ranking_percentages", List.of(5, 10, 20), "tie_break", "sha256-utf8-then-id",
+                "input", Json.object("manifest_sha256", development.manifestHash(), "artifacts", development.artifacts()),
+                "engine", Json.object("name", "scikit-learn", "version", SKLEARN), "artifacts", hashes);
+        if (calibration != null) result.put("calibration_time", DevelopmentCalendar.format(calibration));
+        return result;
+    }
+
     private record Evaluation(Map<String, String> hashes, JsonNode resources) {}
 
     private Evaluation collect(Path worker, Path stage, DevelopmentInput development, LocalDateTime calibration)
             throws IOException {
-        StrictJson.require(Files.isDirectory(worker, LinkOption.NOFOLLOW_LINKS), "Invalid worker output directory");
-        byte[] bytes;
-        try (var stream = ArtifactFiles.open(worker.resolve("receipt.json"))) { bytes = stream.readNBytes(1025); }
-        StrictJson.require(bytes.length <= 1024, "Invalid worker receipt size");
-        JsonNode receipt = StrictJson.parse(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString());
+        JsonNode receipt = readReceipt(worker);
         StrictJson.keys(receipt, "protocol_version", "input_manifest_sha256", "artifacts");
         StrictJson.integer(receipt.get("protocol_version"), 1, 1);
         StrictJson.require(StrictJson.hash(receipt.get("input_manifest_sha256")).equals(development.manifestHash()),
@@ -162,14 +163,22 @@ enum PurchaseEvaluationCommand {
         return new Evaluation(hashes, resources);
     }
 
-    private static String copyVerified(Path worker, Path stage, JsonNode artifacts, String name) throws IOException {
+    static JsonNode readReceipt(Path worker) throws IOException {
+        StrictJson.require(Files.isDirectory(worker, LinkOption.NOFOLLOW_LINKS), "Invalid worker output directory");
+        byte[] bytes;
+        try (var stream = ArtifactFiles.open(worker.resolve("receipt.json"))) { bytes = stream.readNBytes(1025); }
+        StrictJson.require(bytes.length <= 1024, "Invalid worker receipt size");
+        return StrictJson.parse(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString());
+    }
+
+    static String copyVerified(Path worker, Path stage, JsonNode artifacts, String name) throws IOException {
         String expected = StrictJson.hash(artifacts.get(name));
         ArtifactFiles.copy(worker.resolve(name), stage.resolve(name));
         StrictJson.require(Json.hash(stage.resolve(name)).equals(expected), "Invalid worker artifact checksum");
         return expected;
     }
 
-    private void verifyMetrics(JsonNode metrics, DevelopmentInput development) throws IOException {
+    void verifyMetrics(JsonNode metrics, DevelopmentInput development) throws IOException {
         if (this == CALIBRATION) {
             StrictJson.keys(metrics, "schema", "schema_version", "sklearn_version", "folds", "macro",
                     "model_config", "calibration", "comparison");
