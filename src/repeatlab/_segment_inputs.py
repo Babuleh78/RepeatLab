@@ -1,7 +1,7 @@
 """Reconcile saved evaluations with development validation rows without fitting models."""
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import timedelta
 from itertools import pairwise
 from math import isclose, isfinite
@@ -24,6 +24,13 @@ _FIELDS = {
     "score",
     "p_purchase",
 }
+
+
+@dataclass(frozen=True)
+class _Evaluation:
+    predictions: _Predictions
+    reports: list[FoldReport]
+    metrics: dict[str, Any]
 
 
 def _finite(value: str) -> float:
@@ -181,12 +188,12 @@ def _verify_fold(
     return report
 
 
-def _read(
+def _read_reports(
     directory: Path,
     folds: tuple[Fold, ...],
     calibrated: bool,
     calibration_counts: tuple[int, int] | None,
-) -> _Predictions:
+) -> _Evaluation:
     manifest = _document(directory / "manifest.json")
     metrics = _document(directory / "metrics.json")
     kind = "calibration" if calibrated else "boosting"
@@ -237,7 +244,7 @@ def _read(
             all(low[1] <= high[1] for low, high in pairwise(pairs)),
             "inconsistent sigmoid ordering",
         )
-    return result
+    return _Evaluation(result, reports, metrics)
 
 
 def read_evaluation(
@@ -249,6 +256,6 @@ def read_evaluation(
 ) -> _Predictions:
     """Read verified artifacts using the matching expanding or frozen training counts."""
     try:
-        return _read(directory, folds, calibrated, calibration_counts)
+        return _read_reports(directory, folds, calibrated, calibration_counts).predictions
     except (ValueError, KeyError, TypeError, IndexError, OSError, OverflowError, RecursionError):
         raise ValueError("Invalid saved purchase evaluation") from None

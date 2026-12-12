@@ -33,6 +33,16 @@ from repeatlab.purchase_models import (
 _MODELS = ("B3", "B3_calibrated")
 
 
+def _sigmoid_config() -> dict[str, object]:
+    return {
+        "model": "B3_calibrated",
+        "input": "B3.decision_function",
+        "score": "B3.p_purchase",
+        "positive_slope_required": True,
+        "logistic_regression": _LOGISTIC,
+    }
+
+
 @dataclass
 class _Timings:
     base_fit_seconds: float | None = None
@@ -154,13 +164,7 @@ def _calibration_metrics(
         "sklearn_version": version("scikit-learn"),
         "model_config": {
             "B3": _boosting_config(),
-            "B3_calibrated": {
-                "model": "B3_calibrated",
-                "input": "B3.decision_function",
-                "score": "B3.p_purchase",
-                "positive_slope_required": True,
-                "logistic_regression": _LOGISTIC,
-            },
+            "B3_calibrated": _sigmoid_config(),
         },
         "calibration": {
             "snapshot_time": calibration_time,

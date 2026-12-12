@@ -132,7 +132,9 @@ def _model_macro(measurements: list[_Measurement], total: int) -> dict[str, obje
     }
 
 
-def _read_frozen(source: Path, calibration: Path, folds: tuple[Fold, ...]) -> dict[str, _Forecasts]:
+def _frozen_counts(
+    source: Path, calibration: Path, folds: tuple[Fold, ...]
+) -> tuple[tuple[Fold, ...], tuple[int, int]]:
     # Validate the frozen model's training counts against its own cutoff, not the
     # expanding training sets assigned to later development dates.
     cutoff = _document(calibration / "manifest.json")["calibration_time"]
@@ -144,21 +146,28 @@ def _read_frozen(source: Path, calibration: Path, folds: tuple[Fold, ...]) -> di
     rows = sum(snap["complete_labels"] for snap in training)
     positives = sum(snap["positive_labels"] for snap in training)
     fixed = tuple(replace(f, train_rows=rows, train_positives=positives) for f in folds)
-    return read_evaluation(
-        calibration,
-        fixed,
-        calibrated=True,
-        calibration_counts=(cohort["complete_labels"], cohort["positive_labels"]),
-    )
+    return fixed, (cohort["complete_labels"], cohort["positive_labels"])
 
 
 def _metrics(source: Path, boosting: Path, calibration: Path, reference: str) -> dict[str, object]:
     folds = read_development_dataset(source).folds
-    activity, count, threshold = _activity(source, folds, reference)
+    fixed, counts = _frozen_counts(source, calibration, folds)
     panels = {
         "boosting": read_evaluation(boosting, folds, calibrated=False),
-        "calibration": _read_frozen(source, calibration, folds),
+        "calibration": read_evaluation(
+            calibration, fixed, calibrated=True, calibration_counts=counts
+        ),
     }
+    return _segment_metrics(source, folds, reference, panels)
+
+
+def _segment_metrics(
+    source: Path,
+    folds: tuple[Fold, ...],
+    reference: str,
+    panels: dict[str, dict[str, _Forecasts]],
+) -> dict[str, object]:
+    activity, count, threshold = _activity(source, folds, reference)
     by_date: list[dict[str, Any]] = []
     for fold in folds:
         labels = fold.validation_labels

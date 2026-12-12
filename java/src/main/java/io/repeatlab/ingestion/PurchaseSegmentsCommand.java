@@ -91,11 +91,7 @@ final class PurchaseSegmentsCommand {
             SegmentReport.write(html, StrictJson.read(stage.resolve("segments.json")), calendar, reference);
             phase = "publication";
             var hashes = Map.of("segments.json", hash, "report.html", Json.hash(html));
-            var manifest = Json.object("schema", "repeatlab-purchase-segments", "schema_version", 1,
-                    "policy_version", "purchase-segments-v1", "reference_time", reference,
-                    "status", "completed", "data_status", development.dataStatus(),
-                    "input", Json.object("manifest_sha256", development.manifestHash(), "artifacts", development.artifacts()),
-                    "boosting", boosting.provenance(), "calibration", calibration.provenance(), "artifacts", hashes);
+            var manifest = manifest(development, boosting, calibration, reference, hashes);
             transaction.publish(List.of("segments.json", "report.html"), hashes, manifest,
                     Json.object("schema_version", 1, "status", "execution_finished", "started_at", started.toString(),
                             "finished_at", Instant.now().toString(), "java_version", System.getProperty("java.version")));
@@ -113,7 +109,16 @@ final class PurchaseSegmentsCommand {
         }
     }
 
-    private record SavedRun(Path path, String hash, Map<String, String> files) {
+    static Map<String, Object> manifest(DevelopmentInput development, SavedRun boosting, SavedRun calibration,
+                                        String reference, Map<String, String> hashes) {
+        return Json.object("schema", "repeatlab-purchase-segments", "schema_version", 1,
+                "policy_version", "purchase-segments-v1", "reference_time", reference,
+                "status", "completed", "data_status", development.dataStatus(),
+                "input", Json.object("manifest_sha256", development.manifestHash(), "artifacts", development.artifacts()),
+                "boosting", boosting.provenance(), "calibration", calibration.provenance(), "artifacts", hashes);
+    }
+
+    record SavedRun(Path path, String hash, Map<String, String> files) {
         static SavedRun copy(Path source, Path path, DevelopmentInput development, PurchaseEvaluationCommand command)
                 throws IOException {
             Files.createDirectory(path);
