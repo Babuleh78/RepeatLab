@@ -1,7 +1,9 @@
 """Compare histogram gradient boosting with purchase baselines on mature development folds."""
 
 import sys
-from dataclasses import asdict, replace
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from importlib.metadata import version
 from pathlib import Path
@@ -9,6 +11,7 @@ from time import perf_counter
 from typing import BinaryIO
 
 import numpy as np
+from numpy.typing import NDArray
 from sklearn.ensemble import HistGradientBoostingClassifier  # type: ignore[import-untyped]
 from threadpoolctl import threadpool_limits  # type: ignore[import-untyped]
 
@@ -45,22 +48,51 @@ _BOOSTING = {
 }
 
 
-def _boosting_predictions(data: FoldMatrices) -> list[Prediction]:
-    x_train, x_valid = data.x_train, data.x_valid
-    observed = ~np.isnan(x_train).all(axis=0)
-    if not observed.all():
-        # Binning requires an observed training value to define a feature's thresholds.
-        x_train, x_valid = x_train[:, observed], x_valid[:, observed]
-    model = HistGradientBoostingClassifier(**_BOOSTING)
+def _boosting_config() -> dict[str, object]:
+    return {
+        "model": "B3",
+        "features": FEATURE_NAMES,
+        "dtype": "float64",
+        "missing_values": "native_nan",
+        "all_missing": "drop_training_column",
+        "openmp_threads": 1,
+        "hist_gradient_boosting": _BOOSTING,
+    }
+
+
+@contextmanager
+def _boosting_runtime() -> Iterator[None]:
     try:
         with (
             threadpool_limits(limits=1, user_api="openmp"),
             np.errstate(over="raise", invalid="raise", divide="raise"),
         ):
-            model.fit(x_train, data.y_train)
-            probabilities = model.predict_proba(x_valid)[:, 1]
+            yield
     except (ArithmeticError, np.linalg.LinAlgError):
         raise NumericalFitError("Boosting fit or scoring failed") from None
+
+
+@dataclass(frozen=True)
+class FittedBoosting:
+    model: HistGradientBoostingClassifier
+    observed: NDArray[np.bool_]
+
+    def project(self, values: NDArray[np.float64]) -> NDArray[np.float64]:
+        return values if self.observed.all() else values[:, self.observed]
+
+
+def _fit_boosting(data: FoldMatrices) -> FittedBoosting:
+    # Binning requires an observed training value to define a feature's thresholds.
+    observed = ~np.isnan(data.x_train).all(axis=0)
+    fitted = FittedBoosting(HistGradientBoostingClassifier(**_BOOSTING), observed)
+    fitted.model.fit(fitted.project(data.x_train), data.y_train)
+    return fitted
+
+
+def _boosting_predictions(data: FoldMatrices) -> list[Prediction]:
+    with _boosting_runtime():
+        fitted = _fit_boosting(data)
+        probabilities = fitted.model.predict_proba(fitted.project(data.x_valid))[:, 1]
     return _probability_rows(data.customers, probabilities)
 
 
@@ -105,15 +137,7 @@ def _boosting_metrics(
         "sklearn_version": version("scikit-learn"),
         "model_config": {
             "B2": _logistic_config(),
-            "B3": {
-                "model": "B3",
-                "features": FEATURE_NAMES,
-                "dtype": "float64",
-                "missing_values": "native_nan",
-                "all_missing": "drop_training_column",
-                "openmp_threads": 1,
-                "hist_gradient_boosting": _BOOSTING,
-            },
+            "B3": _boosting_config(),
         },
         "folds": documents,
         "macro": _macro(folds, _MODELS),

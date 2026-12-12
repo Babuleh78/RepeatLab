@@ -139,9 +139,10 @@ def _evaluate(
         if 0 < positives < len(y)
         else Metric(None, "one_class")
     )
-    if model in ("B0", "B2", "B3"):
-        loss = Metric(float(log_loss(y, scores, labels=[0, 1])))
-        brier = Metric(float(brier_score_loss(y, scores, pos_label=1)))
+    if model in ("B0", "B2", "B3", "B3_calibrated"):
+        probabilities = [p.p_purchase for p in predictions]
+        loss = Metric(float(log_loss(y, probabilities, labels=[0, 1])))
+        brier = Metric(float(brier_score_loss(y, probabilities, pos_label=1)))
     else:
         loss = brier = Metric(None, "ranking_only")
     metrics = {"average_precision": ap, "roc_auc": auc, "log_loss": loss, "brier_score": brier}
@@ -156,7 +157,12 @@ def _json_line(value: object) -> bytes:
 
 
 def _write_predictions(
-    writer: BinaryIO, predictions: list[Prediction], cutoff: str, model: str
+    writer: BinaryIO,
+    predictions: list[Prediction],
+    cutoff: str,
+    model: str,
+    *,
+    training_cutoff: str | None = None,
 ) -> None:
     for prediction in predictions:
         writer.write(
@@ -165,7 +171,7 @@ def _write_predictions(
                     "customer_id": prediction.customer_id,
                     "snapshot_time": cutoff,
                     "horizon_days": 30,
-                    "training_cutoff": cutoff,
+                    "training_cutoff": training_cutoff or cutoff,
                     "model_version": model,
                     "score": prediction.score,
                     "p_purchase": prediction.p_purchase,

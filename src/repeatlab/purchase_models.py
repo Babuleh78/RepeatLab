@@ -76,13 +76,18 @@ def _fold_matrices(
 
 
 def _probability_rows(
-    customers: tuple[str, ...], probabilities: NDArray[np.float64]
+    customers: tuple[str, ...],
+    probabilities: NDArray[np.float64],
+    *,
+    scores: NDArray[np.float64] | None = None,
 ) -> list[Prediction]:
     if not np.all(np.isfinite(probabilities) & (probabilities >= 0) & (probabilities <= 1)):
         raise NumericalFitError("Invalid predicted probabilities")
+    if scores is None:
+        scores = probabilities
     return [
-        Prediction(customer, float(p), float(p))
-        for customer, p in zip(customers, probabilities, strict=True)
+        Prediction(customer, float(score), float(p))
+        for customer, score, p in zip(customers, scores, probabilities, strict=True)
     ]
 
 
@@ -155,6 +160,10 @@ def _reliability_bins(
 def _training_unavailable(fold: Fold) -> str | None:
     if not fold.validation_features:
         return "empty_validation"
+    return _training_reason(fold)
+
+
+def _training_reason(fold: Fold) -> str | None:
     if not fold.train_rows:
         return "empty_training"
     if fold.train_positives in (0, fold.train_rows):
@@ -163,9 +172,15 @@ def _training_unavailable(fold: Fold) -> str | None:
 
 
 def _record_model(
-    model: str, predictions: list[Prediction], fold: Fold, unavailable: str | None, stream: BinaryIO
+    model: str,
+    predictions: list[Prediction],
+    fold: Fold,
+    unavailable: str | None,
+    stream: BinaryIO,
+    *,
+    training_cutoff: str | None = None,
 ) -> tuple[ModelReport, list[ReliabilityBin]]:
-    _write_predictions(stream, predictions, fold.cutoff, model)
+    _write_predictions(stream, predictions, fold.cutoff, model, training_cutoff=training_cutoff)
     return _evaluate(model, predictions, fold.validation_labels, unavailable), _reliability_bins(
         predictions, fold.validation_labels
     )

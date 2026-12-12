@@ -10,6 +10,9 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -20,7 +23,9 @@ import java.util.Set;
 enum PurchaseEvaluationCommand {
     BASELINES("purchase-baselines", "repeatlab.baselines", "repeatlab-baseline-metrics", List.of("B0", "B1")),
     MODELS("purchase-models", "repeatlab.purchase_models", "repeatlab-purchase-model-metrics", List.of("B0", "B1", "B2")),
-    BOOSTING("purchase-boosting", "repeatlab.boosting", "repeatlab-boosting-metrics", List.of("B0", "B1", "B2", "B3"));
+    BOOSTING("purchase-boosting", "repeatlab.boosting", "repeatlab-boosting-metrics", List.of("B0", "B1", "B2", "B3")),
+    CALIBRATION("purchase-calibration", "repeatlab.calibration", "repeatlab-calibration-metrics",
+            List.of("B3", "B3_calibrated"));
 
     private static final List<String> ARTIFACTS = List.of("predictions.jsonl", "metrics.json");
     private static final Set<String> OPTIONS = Set.of("--input", "--output", "--python");
@@ -46,14 +51,20 @@ enum PurchaseEvaluationCommand {
     }
 
     int run(String[] args, PrintStream out, PrintStream err) {
-        if (args.length != 1 + 2 * OPTIONS.size()) return 64;
+        int optionCount = OPTIONS.size() + (this == CALIBRATION ? 1 : 0);
+        if (args.length != 1 + 2 * optionCount) return 64;
         Map<String, Path> paths = new HashMap<>();
+        LocalDateTime calibration = null;
         try {
             for (int i = 1; i < args.length; i += 2) {
+                if (this == CALIBRATION && args[i].equals("--calibration-time") && calibration == null) {
+                    calibration = ObservedOrdersArguments.parseBound(args[i + 1]);
+                    continue;
+                }
                 if (!OPTIONS.contains(args[i]) || args[i + 1].isBlank()
                         || paths.putIfAbsent(args[i], Path.of(args[i + 1])) != null) return 64;
             }
-        } catch (InvalidPathException invalid) { return 64; }
+        } catch (InvalidPathException | DateTimeParseException invalid) { return 64; }
 
         TransactionalOutput transaction = null;
         Instant started = Instant.now();
@@ -66,18 +77,28 @@ enum PurchaseEvaluationCommand {
             phase = "development_validation";
             Path snapshot = Files.createDirectory(stage.resolve("input"));
             DevelopmentInput development = DevelopmentInput.copy(input, snapshot);
+            if (calibration != null) {
+                var calendar = development.calendar();
+                StrictJson.require(calendar.snapshots().contains(calibration)
+                                && !calibration.plusDays(DevelopmentCalendar.HORIZON_DAYS)
+                                        .isAfter(calendar.validations().getFirst()),
+                        "Expected a calibration snapshot with mature outcomes before evaluation");
+            }
 
             phase = "evaluation";
             Path worker = Files.createDirectory(stage.resolve("worker"));
-            int code = WorkerProcess.run(List.of(paths.get("--python").toString(), "-I", "-m", module,
-                    "--input", snapshot.toString(), "--output", worker.toString()), stage);
+            var invocation = new ArrayList<>(List.of(paths.get("--python").toString(), "-I", "-m", module,
+                    "--input", snapshot.toString(), "--output", worker.toString()));
+            if (calibration != null)
+                invocation.addAll(List.of("--calibration-time", DevelopmentCalendar.format(calibration)));
+            int code = WorkerProcess.run(invocation, stage);
             if (this == MODELS && code == 3)
                 throw new DiagnosticFailure("B2 fit did not converge or produced invalid probabilities");
-            if (this == BOOSTING && code == 3)
+            if ((this == BOOSTING || this == CALIBRATION) && code == 3)
                 throw new DiagnosticFailure("Purchase model fit or scoring failed the numeric checks");
             StrictJson.require(code == 0, "Baseline worker failed: " + code);
             development.verify(snapshot);
-            Evaluation result = collect(worker, stage, development);
+            Evaluation result = collect(worker, stage, development, calibration);
 
             phase = "publication";
             var manifest = Json.object("schema", "repeatlab-" + command, "schema_version", 1,
@@ -86,10 +107,11 @@ enum PurchaseEvaluationCommand {
                     "ranking_percentages", List.of(5, 10, 20), "tie_break", "sha256-utf8-then-id",
                     "input", Json.object("manifest_sha256", development.manifestHash(), "artifacts", development.artifacts()),
                     "engine", Json.object("name", "scikit-learn", "version", SKLEARN), "artifacts", result.hashes());
+            if (calibration != null) manifest.put("calibration_time", DevelopmentCalendar.format(calibration));
             var run = Json.object("schema_version", 1, "status", "execution_finished", "started_at", started.toString(),
                     "finished_at", Instant.now().toString(), "java_version", System.getProperty("java.version"));
             if (result.resources() != null) run.put("resources", result.resources());
-            transaction.publish(ARTIFACTS, result.hashes(), manifest, run);
+            transaction.publish(List.copyOf(result.hashes().keySet()), result.hashes(), manifest, run);
             out.println("Completed: " + development.calendar().validations().size() + " validation dates");
             return development.dataStatus().equals("quarantined") ? 2 : 0;
         } catch (Exception | LinkageError failure) {
@@ -106,7 +128,8 @@ enum PurchaseEvaluationCommand {
 
     private record Evaluation(Map<String, String> hashes, JsonNode resources) {}
 
-    private Evaluation collect(Path worker, Path stage, DevelopmentInput development) throws IOException {
+    private Evaluation collect(Path worker, Path stage, DevelopmentInput development, LocalDateTime calibration)
+            throws IOException {
         StrictJson.require(Files.isDirectory(worker, LinkOption.NOFOLLOW_LINKS), "Invalid worker output directory");
         byte[] bytes;
         try (var stream = ArtifactFiles.open(worker.resolve("receipt.json"))) { bytes = stream.readNBytes(1025); }
@@ -117,17 +140,24 @@ enum PurchaseEvaluationCommand {
         StrictJson.require(StrictJson.hash(receipt.get("input_manifest_sha256")).equals(development.manifestHash()),
                 "Different development input in worker receipt");
         JsonNode artifacts = receipt.get("artifacts");
-        if (this == BOOSTING) StrictJson.keys(artifacts, "metrics.json", "predictions.jsonl", "resources.json");
+        boolean measured = this == BOOSTING || this == CALIBRATION;
+        if (measured) StrictJson.keys(artifacts, "metrics.json", "predictions.jsonl", "resources.json");
         else StrictJson.keys(artifacts, ARTIFACTS.toArray(String[]::new));
         Map<String, String> hashes = new LinkedHashMap<>();
         for (String name : ARTIFACTS) hashes.put(name, copyVerified(worker, stage, artifacts, name));
         JsonNode metrics = StrictJson.read(stage.resolve("metrics.json"));
         verifyMetrics(metrics, development);
         JsonNode resources = null;
-        if (this == BOOSTING) {
+        if (measured) {
             copyVerified(worker, stage, artifacts, "resources.json");
             resources = StrictJson.read(stage.resolve("resources.json"));
-            verifyResources(resources, metrics.get("folds"));
+            StrictJson.version(resources);
+            StrictJson.integer(resources.get("worker_peak_rss_bytes"), 1, Long.MAX_VALUE);
+            if (this == CALIBRATION) {
+                Path report = stage.resolve("calibration.html");
+                CalibrationReport.write(report, metrics, resources, calibration);
+                hashes.put("calibration.html", Json.hash(report));
+            } else verifyResources(resources, metrics.get("folds"));
         }
         return new Evaluation(hashes, resources);
     }
@@ -140,7 +170,13 @@ enum PurchaseEvaluationCommand {
     }
 
     private void verifyMetrics(JsonNode metrics, DevelopmentInput development) throws IOException {
-        if (this == BOOSTING) {
+        if (this == CALIBRATION) {
+            StrictJson.keys(metrics, "schema", "schema_version", "sklearn_version", "folds", "macro",
+                    "model_config", "calibration", "comparison");
+            StrictJson.keys(metrics.get("model_config"), "B3", "B3_calibrated");
+            OrdersDataset.equalText(metrics.get("comparison"), "candidate", "B3_calibrated");
+            OrdersDataset.equalText(metrics.get("comparison"), "reference", "B3");
+        } else if (this == BOOSTING) {
             StrictJson.keys(metrics, "schema", "schema_version", "sklearn_version", "folds", "macro",
                     "model_config", "paired_ap", "comparison");
             StrictJson.keys(metrics.get("paired_ap"), "B2-B0", "B2-B1", "B3-B2");
@@ -171,8 +207,6 @@ enum PurchaseEvaluationCommand {
 
     private static void verifyResources(JsonNode resources, JsonNode metricFolds) throws IOException {
         StrictJson.keys(resources, "schema_version", "worker_peak_rss_bytes", "folds");
-        StrictJson.version(resources);
-        StrictJson.integer(resources.get("worker_peak_rss_bytes"), 1, Long.MAX_VALUE);
         JsonNode folds = resources.get("folds");
         StrictJson.require(folds.isArray() && folds.size() == metricFolds.size(), "Invalid resource fold count");
         for (int i = 0; i < folds.size(); i++) {
