@@ -233,11 +233,20 @@ def test_train_refuses_a_journal_selecting_the_calibrated_candidate(tmp_path: Pa
     _train(panel, log, tmp_path / "rejected", 1)
 
 
-def test_train_rejects_rehashed_parameter_change(trained: Trained, tmp_path: Path) -> None:
+@pytest.mark.parametrize("change", ["parameter", "late_calibration", "empty_validation"])
+def test_train_rejects_rehashed_evidence(trained: Trained, tmp_path: Path, change: str) -> None:
     log = shutil.copytree(trained.journal, tmp_path / "journal")
     path = log / "experiments.json"
     evidence = document(path)
-    evidence["selection"]["parameters"]["hist_gradient_boosting"]["max_iter"] += 1
+    ranking, calibration, _ = evidence["experiments"]
+    if change == "late_calibration":
+        calibration["result"]["calibration"].update(
+            snapshot_time="2023-01-01T00:00:00", label_end=CUTOFF
+        )
+    elif change == "empty_validation":
+        ranking["result"]["folds"][0].update(validation_rows=0, validation_positives=0)
+    else:
+        evidence["selection"]["parameters"]["hist_gradient_boosting"]["max_iter"] += 1
     path.write_text(json.dumps(evidence), encoding="utf-8")
     marker = log / "manifest.json"
     manifest = document(marker)

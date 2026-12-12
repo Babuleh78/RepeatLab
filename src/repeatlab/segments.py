@@ -1,6 +1,7 @@
 """Measure saved purchase forecasts in customer segments fixed before evaluation."""
 
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
 from math import fsum
@@ -135,10 +136,15 @@ def _model_macro(measurements: list[_Measurement], total: int) -> dict[str, obje
 def _frozen_counts(
     source: Path, calibration: Path, folds: tuple[Fold, ...]
 ) -> tuple[tuple[Fold, ...], tuple[int, int]]:
-    # Validate the frozen model's training counts against its own cutoff, not the
-    # expanding training sets assigned to later development dates.
     cutoff = _document(calibration / "manifest.json")["calibration_time"]
     snapshots = _document(source / "audit.json")["snapshots"]
+    return _frozen_folds(snapshots, cutoff, folds)
+
+
+def _frozen_folds(
+    snapshots: Sequence[dict[str, Any]], cutoff: str, folds: tuple[Fold, ...]
+) -> tuple[tuple[Fold, ...], tuple[int, int]]:
+    """Use only the labels available when the frozen model was fitted."""
     cohort = next((snap for snap in snapshots if snap["snapshot_time"] == cutoff), None)
     if cohort is None or cohort["label_end"] > folds[0].cutoff:
         raise ValueError("Missing or immature calibration snapshot")

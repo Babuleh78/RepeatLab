@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
@@ -61,7 +62,8 @@ class ScoringInputTest {
         assertEquals("quarantined", input.dataStatus());
         assertEquals(Json.hash(root.resolve("manifest.json")), input.manifestHash());
         assertEquals(Json.hash(root.resolve(FILE)), input.artifactHash());
-        var record = ScoringInput.parseRow(StrictJson.read(input.file()), input.snapshot(), input.windows(), input.scale(), 179);
+        var record = ScoringInput.parseRow(StrictJson.read(input.file()), input.snapshot(), input.windows(), input.scale(),
+                Duration.between(input.observedFrom(), SNAPSHOT));
         assertEquals("00042", record.customer());
         assertEquals(2, record.knownOrders());
         assertArrayEquals(new double[]{7, 0, 0, 1, 0.01, 2, 1.25, Double.NaN, Double.NaN}, record.values());
@@ -70,7 +72,7 @@ class ScoringInputTest {
         assertThrows(IOException.class, () -> input.verifyRows(2, 3));
     }
 
-    @Test void reconcilesExactOrdersOnlyWhenAllWindowsComplete(@TempDir Path root) throws IOException {
+    @Test void reconcilesAllEligibleOrdersWithTheFullWindow(@TempDir Path root) throws IOException {
         var manifest = manifest(root);
         manifest.put("observed_from", DevelopmentCalendar.format(SNAPSHOT.minusDays(180)));
         manifest.withArray("complete_windows_days").add(180);
@@ -78,8 +80,34 @@ class ScoringInputTest {
         Files.writeString(root.resolve(FILE), Json.encode(full) + "\n");
         ((ObjectNode) manifest.get("artifacts")).put(FILE, Json.hash(root.resolve(FILE)));
         var input = copy(root, manifest, SNAPSHOT);
-        input.verifyRows(1, ScoringInput.parseRow(full, SNAPSHOT, input.windows(), 2, 180).knownOrders());
+        input.verifyRows(1, ScoringInput.parseRow(full, SNAPSHOT, input.windows(), 2, Duration.ofDays(180)).knownOrders());
         assertThrows(IOException.class, () -> input.verifyRows(1, 2));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {7, 30, 90})
+    void reconcilesOrdersWhenHistoryIsExactlyOneWindow(int days, @TempDir Path root) throws IOException {
+        var doc = manifest(root);
+        doc.put("observed_from", DevelopmentCalendar.format(SNAPSHOT.minusDays(days)));
+        var windows = doc.putArray("complete_windows_days");
+        for (int window : PARTIAL) if (window <= days) windows.add(window);
+        var input = copy(root, doc, SNAPSHOT);
+        input.verifyRows(1, 3);
+        assertThrows(IOException.class, () -> input.verifyRows(1, 2));
+    }
+
+    @Test void distinguishesTheLeftEndpointFromOneMicrosecondBeforeIt() throws IOException {
+        var values = row();
+        for (int days : List.of(30, 90)) {
+            values.putNull("order_count_" + days + "d");
+            values.putNull("sales_amount_" + days + "d");
+        }
+        var exact = Duration.ofDays(7);
+        assertThrows(IOException.class, () -> ScoringInput.parseRow(values, SNAPSHOT, List.of(7), 2, exact));
+        var earlier = ScoringInput.parseRow(values, SNAPSHOT, List.of(7), 2, exact.plusNanos(1000));
+        assertEquals(0.0, earlier.values()[1]);
+        values.put("order_count_7d", 1).put("sales_amount_7d", "0.01");
+        assertEquals(1, ScoringInput.parseRow(values, SNAPSHOT, List.of(7), 2, exact).knownOrders());
     }
 
     @Test void rejectsSnapshotBeforeFreeze(@TempDir Path root) throws IOException {
@@ -130,22 +158,22 @@ class ScoringInputTest {
             case "fractional" -> values.put("order_count_90d", 2.0);
             case "cumulative" -> values.put("sales_amount_30d", "1.26");
         }
-        assertThrows(IOException.class, () -> ScoringInput.parseRow(values, SNAPSHOT, PARTIAL, 2, 90));
+        assertThrows(IOException.class, () -> ScoringInput.parseRow(values, SNAPSHOT, PARTIAL, 2, Duration.ofDays(90)));
     }
 
     @Test void comparesAmountsBeforeConversionToDouble() throws IOException {
         var values = row().put("sales_amount_30d", "9007199254740992.01")
                 .put("sales_amount_90d", "9007199254740992.02");
-        var valid = ScoringInput.parseRow(values, SNAPSHOT, PARTIAL, 2, 90);
+        var valid = ScoringInput.parseRow(values, SNAPSHOT, PARTIAL, 2, Duration.ofDays(90));
         assertEquals(valid.values()[4], valid.values()[6]);
         values.put("sales_amount_90d", "9007199254740992.00");
-        assertThrows(IOException.class, () -> ScoringInput.parseRow(values, SNAPSHOT, PARTIAL, 2, 90));
+        assertThrows(IOException.class, () -> ScoringInput.parseRow(values, SNAPSHOT, PARTIAL, 2, Duration.ofDays(90)));
     }
 
     @Test void eligibleCustomerWithNoCompleteWindowStillAccountsForOneOrder() throws IOException {
         var values = row().put("recency_days", 1);
         for (String field : ActivityAnalytics.FEATURES) if (!field.equals("recency_days")) values.putNull(field);
-        var result = ScoringInput.parseRow(values, SNAPSHOT, List.of(), 0, 1);
+        var result = ScoringInput.parseRow(values, SNAPSHOT, List.of(), 0, Duration.ofDays(1));
         assertEquals(1, result.knownOrders());
         for (int i = 1; i < result.values().length; i++) assertTrue(Double.isNaN(result.values()[i]));
     }

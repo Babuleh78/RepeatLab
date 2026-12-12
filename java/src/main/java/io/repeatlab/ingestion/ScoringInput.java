@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeParseException;
 import java.util.List;
@@ -96,12 +97,17 @@ record ScoringInput(Path file, String manifestHash, String artifactHash, String 
         for (String name : TransactionalOutput.ARTIFACTS) StrictJson.hash(files.get(name));
     }
 
-    static Row parseRow(JsonNode row, LocalDateTime snapshot, List<Integer> windows, int scale, long ageDays)
+    private static boolean coversAllOrders(int days, Duration history) {
+        // Eligible purchases are bounded by 180 days and by the inclusive start of observation.
+        return days == 180 || history.equals(Duration.ofDays(days));
+    }
+
+    static Row parseRow(JsonNode row, LocalDateTime snapshot, List<Integer> windows, int scale, Duration history)
             throws IOException {
         StrictJson.keys(row, FIELDS);
         OrdersDataset.equalText(row, "snapshot_time", DevelopmentCalendar.format(snapshot));
         String customer = OrdersDataset.identifier(row.get("customer_id"));
-        long recency = StrictJson.integer(row.get("recency_days"), 0, Math.min(ageDays, 180));
+        long recency = StrictJson.integer(row.get("recency_days"), 0, Math.min(history.toDays(), 180));
         double[] values = new double[ActivityAnalytics.FEATURES.size()];
         values[0] = recency;
         long lastCount = 0;
@@ -124,7 +130,8 @@ record ScoringInput(Path file, String manifestHash, String artifactHash, String 
             StrictJson.require(amount.compareTo(lastAmount) == Long.compare(count, lastCount),
                     "Inconsistent cumulative sales");
             // A floored recency equal to a window may lie on or just outside its left boundary.
-            if (recency < days || days == 180) StrictJson.require(count > 0, "Missing observed purchase");
+            if (recency < days || coversAllOrders(days, history))
+                StrictJson.require(count > 0, "Missing observed purchase");
             else if (recency > days) StrictJson.require(count == 0, "Unexpected observed purchase");
             values[offset++] = count;
             values[offset++] = amount.doubleValue();
@@ -137,7 +144,8 @@ record ScoringInput(Path file, String manifestHash, String artifactHash, String 
 
     void verifyRows(long rows, long orders) throws IOException {
         StrictJson.require(rows == customers, "Activity customer count mismatch");
-        StrictJson.require(windows.contains(180) ? orders == eligibleOrders : orders <= eligibleOrders,
+        boolean exact = !windows.isEmpty() && coversAllOrders(windows.getLast(), Duration.between(observedFrom, snapshot));
+        StrictJson.require(exact ? orders == eligibleOrders : orders <= eligibleOrders,
                 "Activity order count mismatch");
     }
 }

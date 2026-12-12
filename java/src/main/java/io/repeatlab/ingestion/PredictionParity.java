@@ -15,7 +15,7 @@ import java.util.List;
 record PredictionParity(long rows, double maximumError) {
     static final double TOLERANCE = 1e-12;
 
-    private record Layout(LocalDateTime time, List<Integer> windows, int scale, long ageDays) {}
+    private record Layout(LocalDateTime time, List<Integer> windows, int scale, Duration history) {}
 
     static PredictionParity verify(Path input, Path predictions, DevelopmentCalendar calendar,
                                    BoostingModel model) throws IOException {
@@ -31,7 +31,7 @@ record PredictionParity(long rows, double maximumError) {
             equalText(snap, "snapshot_time", key);
             var windows = ActivityHistory.completeWindows(calendar.from(), time);
             int scale = (int) StrictJson.integer(snap.get("decimal_scale"), 0, 38);
-            layouts.put(key, new Layout(time, windows, scale, Duration.between(calendar.from(), time).toDays()));
+            layouts.put(key, new Layout(time, windows, scale, Duration.between(calendar.from(), time)));
             long n = OrdersDataset.count(snap, "customers");
             StrictJson.integer(snap.get("complete_labels"), n, n);
             total = Math.addExact(total, n);
@@ -53,7 +53,7 @@ record PredictionParity(long rows, double maximumError) {
                 String stamp = StrictJson.text(fields.get("snapshot_time"));
                 Layout layout = layouts.get(stamp);
                 require(layout != null, "Unknown parity snapshot");
-                var row = ScoringInput.parseRow(fields, layout.time(), layout.windows(), layout.scale(), layout.ageDays());
+                var row = ScoringInput.parseRow(fields, layout.time(), layout.windows(), layout.scale(), layout.history());
                 String expected = reference.readLine();
                 require(expected != null, "Missing reference prediction");
                 var record = StrictJson.parse(expected);

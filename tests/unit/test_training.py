@@ -82,7 +82,10 @@ def _panel(n: int = 13, *, extra_days: int = 0) -> dict[str, Any]:
     return files
 
 
-def _log(dates: list[str]) -> dict[str, Any]:
+def _log(files: dict[str, Any]) -> dict[str, Any]:
+    dates = files["manifest.json"]["calendar"]["validation_times"]
+    snapshots = files["audit.json"]["snapshots"]
+    cohort = snapshots[1]
     labels = {f"private-{i:02}": i % 2 for i in range(40)}
     base = [Prediction(key, 0.5, 0.5) for key in labels]
     raw = [Prediction(k, 0.9 if v else 0.1, 0.9 if v else 0.1) for k, v in labels.items()]
@@ -96,17 +99,32 @@ def _log(dates: list[str]) -> dict[str, Any]:
     def result(fixed: bool) -> dict[str, Any]:
         folds: list[dict[str, Any]] = []
         for t in dates:
+            cutoff = cohort["snapshot_time"] if fixed else t
+            training = [s for s in snapshots if s["label_end"] <= cutoff]
             details = {}
             for name, ap, p in (("B2", 0.5, 0.5), ("B3", 1.0, 0.9), ("B3_calibrated", 1.0, 0.6)):
+                if name == ("B2" if fixed else "B3_calibrated"):
+                    continue
                 details[name] = {
+                    "status": "ok",
+                    "reason": None,
+                    "prediction_rows": 40,
                     "metrics": {
                         "average_precision": {"value": ap},
                         "log_loss": {"value": -math.log(p)},
                         "brier_score": {"value": (1 - p) ** 2},
-                    }
+                    },
                 }
             folds.append(
-                {"fold_id": t, "models": details, "validation_rows": 40, "validation_positives": 20}
+                {
+                    "fold_id": t,
+                    "models": details,
+                    "train_rows": sum(s["complete_labels"] for s in training),
+                    "train_positives": sum(s["positive_labels"] for s in training),
+                    "validation_rows": 40,
+                    "validation_positives": 20,
+                    "prevalence": 0.5,
+                }
             )
         return {
             "sklearn_version": "1.9.1",
@@ -140,7 +158,17 @@ def _log(dates: list[str]) -> dict[str, Any]:
             "folds": [{"fold_id": date, "delta": 0.5, "reason": None} for date in dates],
         }
     }
-    second["calibration"] = {"status": "ok"}
+    second["calibration"] = {
+        "status": "ok",
+        "reason": None,
+        "snapshot_time": cohort["snapshot_time"],
+        "label_end": cohort["label_end"],
+        "train_rows": 40,
+        "rows": cohort["complete_labels"],
+        "positives": cohort["positive_labels"],
+        "slope": 1.0,
+        "intercept": 0.0,
+    }
     return {
         "schema": "repeatlab-purchase-experiments-log",
         "schema_version": 1,
@@ -152,7 +180,7 @@ def _log(dates: list[str]) -> dict[str, Any]:
         "experiments": [
             _comparison("ranking", first),
             _comparison("calibration", second),
-            {"id": "segments"},
+            {"id": "segments", "result": {"reference_time": cohort["snapshot_time"]}},
         ],
         "selection": _selection(first, second),
     }
@@ -160,8 +188,7 @@ def _log(dates: list[str]) -> dict[str, Any]:
 
 @pytest.fixture(scope="module")
 def template() -> dict[str, Any]:
-    dates = _panel()["manifest.json"]["calendar"]["validation_times"]
-    stub: dict[str, Any] = json.loads(_json_line(_log(dates)))
+    stub: dict[str, Any] = json.loads(_json_line(_log(_panel())))
     return stub
 
 
@@ -270,6 +297,21 @@ def test_reject_censored_or_single_class(tmp_path: Path) -> None:
         ("experiments.1.result.comparison.bootstrap.seed", False),
         ("experiments.1.result.comparison.mean_brier_gain", 0.1),
         ("experiments.1.result.calibration.status", "unavailable"),
+        ("experiments.1.result.calibration.label_end", "2021-03-02T00:00:00"),
+        ("experiments.1.result.calibration.train_rows", 80),
+        ("experiments.1.result.calibration.rows", 41),
+        ("experiments.1.result.calibration.positives", 19),
+        ("experiments.1.result.comparison.bootstrap.customers", 120),
+        ("experiments.0.result.folds.1.train_rows", 40),
+        ("experiments.0.result.folds.1.train_positives", 20),
+        ("experiments.0.result.folds.1.validation_rows", 0),
+        ("experiments.1.result.folds.2.train_rows", 80),
+        ("experiments.1.result.folds.2.train_positives", 19),
+        ("experiments.1.result.folds.2.validation_positives", 0),
+        ("experiments.1.result.folds.2.prevalence", 0.1),
+        ("experiments.0.result.folds.0.models.B2.prediction_rows", 0),
+        ("experiments.1.result.folds.0.models.B3_calibrated.status", "unavailable"),
+        ("experiments.2.result.reference_time", "2023-01-01T00:00:00"),
         ("experiments.1.result.macro.B3.metrics.log_loss.mean", 0.001),
         ("experiments.0.result.paired_ap.B3-B2.mean", 0.001),
         ("experiments.0.result.folds.0.models.B2.metrics.average_precision.value", 0.96),
@@ -301,6 +343,30 @@ def test_reject_inconsistent_selection_before_fit(
     assert "private" not in err and str(tmp_path) not in err
 
 
+@pytest.mark.parametrize("cutoff", ["2021-01-31", "2021-10-27", "2023-01-01"])
+def test_reject_calibration_outside_calendar_or_maturing_too_late(
+    tmp_path: Path, template: dict[str, Any], monkeypatch: pytest.MonkeyPatch, cutoff: str
+) -> None:
+    files = _panel()
+    journal = deepcopy(template)
+    report = journal["experiments"][1]["result"]
+    start = datetime.fromisoformat(cutoff)
+    # Keep both the horizon and the frozen model's training counts plausible.
+    mature = [s for s in files["audit.json"]["snapshots"] if s["label_end"] <= start.isoformat()]
+    rows = len(mature) * 40
+    report["calibration"].update(
+        snapshot_time=start.isoformat(),
+        label_end=(start + timedelta(days=30)).isoformat(),
+        train_rows=rows,
+    )
+    for fold in report["folds"]:
+        fold.update(train_rows=rows, train_positives=rows // 2)
+    args = _paths(tmp_path, files, journal)
+    monkeypatch.setattr(training, "_fit_boosting", lambda *a: pytest.fail("Unexpected training"))
+    assert training.main(args) == 1
+    assert not list((tmp_path / "output").iterdir())
+
+
 def test_cutoff_is_observation_end_not_last_maturity(
     tmp_path: Path,
     template: dict[str, Any],
@@ -323,10 +389,10 @@ def test_split_on_missingness_and_projection(tmp_path: Path) -> None:
     for target in files["labels.jsonl"]:
         index = files["manifest.json"]["calendar"]["snapshot_times"].index(target["snapshot_time"])
         if index < 2:
-            target["label"] = 0
+            target["label"] = int(target["customer_id"] == "private-01")
     for audit in files["audit.json"]["snapshots"][:2]:
-        audit["positive_labels"] = 0
-    record = json.loads(_json_line(_log(files["manifest.json"]["calendar"]["validation_times"])))
+        audit["positive_labels"] = 1
+    record = json.loads(_json_line(_log(files)))
     args = _paths(tmp_path, files, record)
     assert training.main(args) == 0
     model = json.loads((tmp_path / "output/model.json").read_bytes())

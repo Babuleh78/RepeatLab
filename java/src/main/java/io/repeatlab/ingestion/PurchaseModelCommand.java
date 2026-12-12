@@ -91,7 +91,7 @@ final class PurchaseModelCommand {
         String status = model.status().equals("quarantined") ? model.status() : input.dataStatus();
         Path file = stage.resolve(PREDICTIONS);
         var seen = new HashSet<String>();
-        long age = Duration.between(input.observedFrom(), input.snapshot()).toDays();
+        Duration age = Duration.between(input.observedFrom(), input.snapshot());
         long orders = 0;
         String stamp = DevelopmentCalendar.format(input.snapshot());
         try (var reader = ArtifactFiles.reader(input.file());

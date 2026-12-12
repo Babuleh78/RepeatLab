@@ -456,13 +456,22 @@ class FinalTraining:
     rows: int
     positives: int
     snapshots: int
+    audit: tuple[dict[str, Any], ...]
+    folds: tuple[Fold, ...]
 
 
 def read_final_training(source: Path) -> FinalTraining:
     """Refit once across the whole verified panel, including the last validation date."""
-    snapshots, _ = _verified(source, model_rows=True, refit=True)
+    snapshots, windows = _verified(source, model_rows=True, refit=True)
     ordered = tuple(snapshots.values())
     rows = sum(len(snap.labels) for snap in ordered)
     positives = sum(snap.positives for snap in ordered)
     _require(0 < positives < rows, "Both classes are required for refitting")
-    return FinalTraining(_training(ordered), rows, positives, len(ordered))
+    return FinalTraining(
+        _training(ordered),
+        rows,
+        positives,
+        len(ordered),
+        tuple(snap.audit for snap in ordered),
+        tuple(fold for fold, _ in windows),
+    )

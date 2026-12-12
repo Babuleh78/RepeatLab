@@ -13,17 +13,25 @@ import numpy as np
 
 from repeatlab import _calibration_comparison as calibration
 from repeatlab import _paired_bootstrap as ranking
-from repeatlab._development import FEATURE_NAMES, _rows, _time, read_final_training
+from repeatlab._development import (
+    FEATURE_NAMES,
+    FinalTraining,
+    Fold,
+    _rows,
+    _time,
+    read_final_training,
+)
 from repeatlab._experiment_checks import _check_config
 from repeatlab._resources import peak_rss_bytes
-from repeatlab._segment_inputs import _document, _matches
+from repeatlab._segment_inputs import _calibration_reason, _document, _matches
 from repeatlab.baselines import _json_line
 from repeatlab.boosting import FittedBoosting, _boosting_config, _boosting_runtime, _fit_boosting
 from repeatlab.calibration import _sigmoid_config
 from repeatlab.cleaning import _integer, _object, _require, _text
 from repeatlab.experiments import _comparison, _selection
 from repeatlab.orders import _ArgumentParser, _CreatedFiles, _file_sha256
-from repeatlab.purchase_models import _fold_matrices, _logistic_config
+from repeatlab.purchase_models import _fold_matrices, _logistic_config, _training_reason
+from repeatlab.segments import _frozen_folds
 
 type _Doc = dict[str, Any]
 _SKLEARN = "1.9.1"
@@ -35,7 +43,32 @@ def _number(value: object) -> float:
     return value
 
 
-def _evidence(entry: _Doc, dates: list[str], *, fixed: bool) -> _Doc:
+def _check_folds(report: _Doc, folds: tuple[Fold, ...]) -> None:
+    for saved, fold in zip(report["folds"], folds, strict=True):
+        rows = len(fold.validation_labels)
+        hits = sum(fold.validation_labels.values())
+        _require(
+            _training_reason(fold) is None
+            and hits > 0
+            and saved["fold_id"] == fold.cutoff
+            and _integer(saved["train_rows"]) == fold.train_rows
+            and _integer(saved["train_positives"]) == fold.train_positives
+            and _integer(saved["validation_rows"]) == rows
+            and _integer(saved["validation_positives"]) == hits
+            and _matches(saved["prevalence"], hits / rows),
+            "Inconsistent experiment fold",
+        )
+        for model in saved["models"].values():
+            _require(
+                model["status"] == "ok"
+                and model["reason"] is None
+                and _integer(model["prediction_rows"]) == rows,
+                "Incomplete experiment predictions",
+            )
+
+
+def _evidence(entry: _Doc, folds: tuple[Fold, ...], customers: int, *, fixed: bool) -> _Doc:
+    dates = [fold.cutoff for fold in folds]
     report: _Doc = entry["result"]
     comparison = report["comparison"]
     bootstrap = comparison["bootstrap"]
@@ -57,7 +90,7 @@ def _evidence(entry: _Doc, dates: list[str], *, fixed: bool) -> _Doc:
         and bootstrap["confidence_level"] == 0.95
         and bootstrap["unit"] == "customer"
         and bootstrap["method"] == "paired_percentile"
-        and _integer(bootstrap["customers"]) > 0
+        and _integer(bootstrap["customers"]) == customers
         and _number(bootstrap["lower"]) <= _number(bootstrap["upper"]),
         "Invalid paired comparison",
     )
@@ -95,14 +128,13 @@ def _evidence(entry: _Doc, dates: list[str], *, fixed: bool) -> _Doc:
             )
         return math.fsum(difference(fold, metric) for fold in report["folds"]) / len(dates)
 
-    _require([f["fold_id"] for f in report["folds"]] == dates, "Mismatched validation dates")
+    _check_folds(report, folds)
     if fixed:
         _check_config(report, {"B3": _boosting_config(), "B3_calibrated": _sigmoid_config()})
         log_gain = _number(comparison["mean_log_loss_gain"])
         brier_gain = _number(comparison["mean_brier_gain"])
         _require(
             bootstrap["metric"] == "mean_log_loss_gain"
-            and report["calibration"]["status"] == "ok"
             and _matches(log_gain, mean("log_loss"))
             and _matches(brier_gain, mean("brier_score"))
             and _matches(
@@ -156,7 +188,7 @@ def _evidence(entry: _Doc, dates: list[str], *, fixed: bool) -> _Doc:
     return report
 
 
-def _verify_journal(log: _Doc, metadata: _Doc, input_hash: str) -> None:
+def _verify_journal(log: _Doc, metadata: _Doc, input_hash: str, panel: FinalTraining) -> None:
     _require(
         log["schema"] == "repeatlab-purchase-experiments-log"
         and _integer(log["schema_version"]) == 1
@@ -168,12 +200,22 @@ def _verify_journal(log: _Doc, metadata: _Doc, input_hash: str) -> None:
         ),
         "Mismatched experiment input",
     )
-    dates = metadata["calendar"]["validation_times"]
     first, second, segments = log["experiments"]
-    expanding = _evidence(first, dates, fixed=False)
-    frozen = _evidence(second, dates, fixed=True)
+    record = second["result"]["calibration"]
+    cutoff = _text(record["snapshot_time"])
+    fixed, counts = _frozen_folds(panel.audit, cutoff, panel.folds)
+    _require(
+        _calibration_reason(record, cutoff, fixed[0], counts) is None,
+        "Unavailable calibration",
+    )
+    customers = len({key for fold in panel.folds for key in fold.validation_labels})
+    expanding = _evidence(first, panel.folds, customers, fixed=False)
+    frozen = _evidence(second, fixed, customers, fixed=True)
+    reference = _text(segments["result"]["reference_time"])
     _require(
         segments["id"] == "segments"
+        and reference in metadata["calendar"]["snapshot_times"]
+        and reference < panel.folds[0].cutoff
         and _json_line(log["selection"]) == _json_line(_selection(expanding, frozen)),
         "Mismatched model selection",
     )
@@ -242,8 +284,8 @@ def _write(source: Path, journal: Path, freeze: str, commit: str, output: Path) 
         and _time(cutoff) <= _time(freeze),
         "Incompatible runtime or training bounds",
     )
-    _verify_journal(_document(journal / "experiments.json"), metadata, input_hash)
     panel = read_final_training(source)
+    _verify_journal(_document(journal / "experiments.json"), metadata, input_hash, panel)
     data = _fold_matrices(panel.training, panel.rows, {})
     created = _CreatedFiles()
     try:
