@@ -4,7 +4,7 @@ import json
 import re
 from bisect import bisect_right
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from itertools import accumulate
 from pathlib import Path
@@ -59,6 +59,13 @@ class FitFold:
     baseline: Fold
     training: Iterator[tuple[FeatureVector, int]]
     validation: dict[str, FeatureVector]
+
+
+@dataclass(frozen=True, slots=True)
+class CalibrationSplit:
+    calibration: FitFold
+    label_end: str
+    validation: tuple[tuple[Fold, dict[str, FeatureVector]], ...]
 
 
 @dataclass(slots=True)
@@ -378,7 +385,11 @@ def _verified(
     source: Path, *, model_rows: bool
 ) -> tuple[dict[str, _Snapshot], list[tuple[Fold, int]]]:
     try:
-        return _read(source, model_rows)
+        snapshots, windows = _read(source, model_rows)
+        if model_rows:
+            for snap in snapshots.values():
+                snap.vectors = dict(sorted(snap.vectors.items()))
+        return snapshots, windows
     except (ValueError, KeyError, OSError, OverflowError, RecursionError):
         # Parser and filesystem exceptions can carry customer values or operator paths.
         raise ValueError("Invalid development dataset") from None
@@ -402,7 +413,33 @@ def read_model_folds(source: Path) -> Iterator[FitFold]:
     """Verify all assignments, then expose one mature training prefix at a time."""
     snapshots, windows = _verified(source, model_rows=True)
     ordered = tuple(snapshots.values())
-    for snap in ordered:
-        snap.vectors = dict(sorted(snap.vectors.items()))
     for fold, mature in windows:
         yield FitFold(fold, _training(ordered[:mature]), snapshots[fold.cutoff].vectors.copy())
+
+
+def read_calibration_split(source: Path, calibration_time: str) -> CalibrationSplit:
+    """Freeze the training prefix at the calibration snapshot for all later evaluations."""
+    snapshots, windows = _verified(source, model_rows=True)
+    cohort = snapshots.get(calibration_time)
+    if cohort is None or cohort.end > windows[0][0].cutoff:
+        raise ValueError("Calibration must mature before the first evaluation")
+    training = tuple(snap for snap in snapshots.values() if snap.end <= calibration_time)
+    train_rows = sum(len(snap.labels) for snap in training)
+    positives = sum(snap.positives for snap in training)
+    calibration = Fold(
+        calibration_time,
+        train_rows,
+        positives,
+        cohort.recency,
+        {key: value for key, value in cohort.labels.items() if value is not None},
+    )
+    validation = tuple(
+        (
+            replace(fold, train_rows=train_rows, train_positives=positives),
+            snapshots[fold.cutoff].vectors,
+        )
+        for fold, _ in windows
+    )
+    return CalibrationSplit(
+        FitFold(calibration, _training(training), cohort.vectors), cohort.end, validation
+    )
