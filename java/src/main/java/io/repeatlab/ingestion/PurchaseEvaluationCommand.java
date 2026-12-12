@@ -19,7 +19,8 @@ import java.util.Set;
 
 enum PurchaseEvaluationCommand {
     BASELINES("purchase-baselines", "repeatlab.baselines", "repeatlab-baseline-metrics", List.of("B0", "B1")),
-    MODELS("purchase-models", "repeatlab.purchase_models", "repeatlab-purchase-model-metrics", List.of("B0", "B1", "B2"));
+    MODELS("purchase-models", "repeatlab.purchase_models", "repeatlab-purchase-model-metrics", List.of("B0", "B1", "B2")),
+    BOOSTING("purchase-boosting", "repeatlab.boosting", "repeatlab-boosting-metrics", List.of("B0", "B1", "B2", "B3"));
 
     private static final List<String> ARTIFACTS = List.of("predictions.jsonl", "metrics.json");
     private static final Set<String> OPTIONS = Set.of("--input", "--output", "--python");
@@ -72,9 +73,11 @@ enum PurchaseEvaluationCommand {
                     "--input", snapshot.toString(), "--output", worker.toString()), stage);
             if (this == MODELS && code == 3)
                 throw new DiagnosticFailure("B2 fit did not converge or produced invalid probabilities");
+            if (this == BOOSTING && code == 3)
+                throw new DiagnosticFailure("Purchase model fit or scoring failed the numeric checks");
             StrictJson.require(code == 0, "Baseline worker failed: " + code);
             development.verify(snapshot);
-            Map<String, String> hashes = collect(worker, stage, development);
+            Evaluation result = collect(worker, stage, development);
 
             phase = "publication";
             var manifest = Json.object("schema", "repeatlab-" + command, "schema_version", 1,
@@ -82,10 +85,11 @@ enum PurchaseEvaluationCommand {
                     "data_status", development.dataStatus(), "models", models, "horizon_days", 30,
                     "ranking_percentages", List.of(5, 10, 20), "tie_break", "sha256-utf8-then-id",
                     "input", Json.object("manifest_sha256", development.manifestHash(), "artifacts", development.artifacts()),
-                    "engine", Json.object("name", "scikit-learn", "version", SKLEARN), "artifacts", hashes);
+                    "engine", Json.object("name", "scikit-learn", "version", SKLEARN), "artifacts", result.hashes());
             var run = Json.object("schema_version", 1, "status", "execution_finished", "started_at", started.toString(),
                     "finished_at", Instant.now().toString(), "java_version", System.getProperty("java.version"));
-            transaction.publish(ARTIFACTS, hashes, manifest, run);
+            if (result.resources() != null) run.put("resources", result.resources());
+            transaction.publish(ARTIFACTS, result.hashes(), manifest, run);
             out.println("Completed: " + development.calendar().validations().size() + " validation dates");
             return development.dataStatus().equals("quarantined") ? 2 : 0;
         } catch (Exception | LinkageError failure) {
@@ -100,7 +104,9 @@ enum PurchaseEvaluationCommand {
         }
     }
 
-    private Map<String, String> collect(Path worker, Path stage, DevelopmentInput development) throws IOException {
+    private record Evaluation(Map<String, String> hashes, JsonNode resources) {}
+
+    private Evaluation collect(Path worker, Path stage, DevelopmentInput development) throws IOException {
         StrictJson.require(Files.isDirectory(worker, LinkOption.NOFOLLOW_LINKS), "Invalid worker output directory");
         byte[] bytes;
         try (var stream = ArtifactFiles.open(worker.resolve("receipt.json"))) { bytes = stream.readNBytes(1025); }
@@ -111,16 +117,38 @@ enum PurchaseEvaluationCommand {
         StrictJson.require(StrictJson.hash(receipt.get("input_manifest_sha256")).equals(development.manifestHash()),
                 "Different development input in worker receipt");
         JsonNode artifacts = receipt.get("artifacts");
-        StrictJson.keys(artifacts, ARTIFACTS.toArray(String[]::new));
+        if (this == BOOSTING) StrictJson.keys(artifacts, "metrics.json", "predictions.jsonl", "resources.json");
+        else StrictJson.keys(artifacts, ARTIFACTS.toArray(String[]::new));
         Map<String, String> hashes = new LinkedHashMap<>();
-        for (String name : ARTIFACTS) {
-            String expected = StrictJson.hash(artifacts.get(name));
-            ArtifactFiles.copy(worker.resolve(name), stage.resolve(name));
-            StrictJson.require(Json.hash(stage.resolve(name)).equals(expected), "Invalid worker artifact checksum");
-            hashes.put(name, expected);
-        }
+        for (String name : ARTIFACTS) hashes.put(name, copyVerified(worker, stage, artifacts, name));
         JsonNode metrics = StrictJson.read(stage.resolve("metrics.json"));
-        if (this == MODELS) {
+        verifyMetrics(metrics, development);
+        JsonNode resources = null;
+        if (this == BOOSTING) {
+            copyVerified(worker, stage, artifacts, "resources.json");
+            resources = StrictJson.read(stage.resolve("resources.json"));
+            verifyResources(resources, metrics.get("folds"));
+        }
+        return new Evaluation(hashes, resources);
+    }
+
+    private static String copyVerified(Path worker, Path stage, JsonNode artifacts, String name) throws IOException {
+        String expected = StrictJson.hash(artifacts.get(name));
+        ArtifactFiles.copy(worker.resolve(name), stage.resolve(name));
+        StrictJson.require(Json.hash(stage.resolve(name)).equals(expected), "Invalid worker artifact checksum");
+        return expected;
+    }
+
+    private void verifyMetrics(JsonNode metrics, DevelopmentInput development) throws IOException {
+        if (this == BOOSTING) {
+            StrictJson.keys(metrics, "schema", "schema_version", "sklearn_version", "folds", "macro",
+                    "model_config", "paired_ap", "comparison");
+            StrictJson.keys(metrics.get("paired_ap"), "B2-B0", "B2-B1", "B3-B2");
+            StrictJson.keys(metrics.get("model_config"), "B2", "B3");
+            var comparison = metrics.get("comparison");
+            OrdersDataset.equalText(comparison, "candidate", "B3");
+            OrdersDataset.equalText(comparison, "reference", "B2");
+        } else if (this == MODELS) {
             StrictJson.keys(metrics, "schema", "schema_version", "sklearn_version", "folds", "macro", "model_config", "paired_ap");
             StrictJson.keys(metrics.get("paired_ap"), "B2-B0", "B2-B1");
             StrictJson.require(metrics.get("model_config").isObject(), "Missing model configuration");
@@ -139,6 +167,26 @@ enum PurchaseEvaluationCommand {
             OrdersDataset.equalText(folds.get(i), "fold_id", DevelopmentCalendar.format(dates.get(i)));
             StrictJson.keys(folds.get(i).get("models"), modelNames);
         }
-        return hashes;
+    }
+
+    private static void verifyResources(JsonNode resources, JsonNode metricFolds) throws IOException {
+        StrictJson.keys(resources, "schema_version", "worker_peak_rss_bytes", "folds");
+        StrictJson.version(resources);
+        StrictJson.integer(resources.get("worker_peak_rss_bytes"), 1, Long.MAX_VALUE);
+        JsonNode folds = resources.get("folds");
+        StrictJson.require(folds.isArray() && folds.size() == metricFolds.size(), "Invalid resource fold count");
+        for (int i = 0; i < folds.size(); i++) {
+            JsonNode fold = folds.get(i), metrics = metricFolds.get(i);
+            StrictJson.keys(fold, "fold_id", "fit_predict_seconds");
+            OrdersDataset.equalText(fold, "fold_id", StrictJson.text(metrics.get("fold_id")));
+            JsonNode times = fold.get("fit_predict_seconds");
+            StrictJson.keys(times, "B2", "B3");
+            for (String model : List.of("B2", "B3")) {
+                boolean fitted = StrictJson.text(metrics.get("models").get(model).get("status")).equals("ok");
+                JsonNode elapsed = times.get(model);
+                StrictJson.require(fitted ? elapsed.isNumber() && Double.isFinite(elapsed.doubleValue())
+                        && elapsed.doubleValue() >= 0 : elapsed.isNull(), "Invalid model elapsed time");
+            }
+        }
     }
 }
