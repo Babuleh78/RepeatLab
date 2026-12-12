@@ -336,12 +336,17 @@ def _verify_assignments(
     return totals
 
 
-def _read(source: Path, model_rows: bool) -> tuple[dict[str, _Snapshot], list[tuple[Fold, int]]]:
+def _read(
+    source: Path, model_rows: bool, refit: bool
+) -> tuple[dict[str, _Snapshot], list[tuple[Fold, int]]]:
     manifest = _document(source / "manifest.json")
     audit = _object(_document(source / "audit.json"), {"schema_version", "snapshots", "folds"})
     snapshots, cutoffs = _snapshots(manifest, audit)
     model_dates: set[str] = set()
-    if model_rows:
+    if refit:
+        _require(all(snap.complete for snap in snapshots.values()), "Incomplete training horizon")
+        model_dates.update(snapshots)
+    elif model_rows:
         model_dates.update(t for t in cutoffs if snapshots[t].complete)
         model_dates.update(t for t, snap in snapshots.items() if snap.end <= cutoffs[-1])
     _read_observations(source, snapshots, model_dates)
@@ -382,10 +387,10 @@ def _read(source: Path, model_rows: bool) -> tuple[dict[str, _Snapshot], list[tu
 
 
 def _verified(
-    source: Path, *, model_rows: bool
+    source: Path, *, model_rows: bool, refit: bool = False
 ) -> tuple[dict[str, _Snapshot], list[tuple[Fold, int]]]:
     try:
-        snapshots, windows = _read(source, model_rows)
+        snapshots, windows = _read(source, model_rows, refit)
         if model_rows:
             for snap in snapshots.values():
                 snap.vectors = dict(sorted(snap.vectors.items()))
@@ -443,3 +448,21 @@ def read_calibration_split(source: Path, calibration_time: str) -> CalibrationSp
     return CalibrationSplit(
         FitFold(calibration, _training(training), cohort.vectors), cohort.end, validation
     )
+
+
+@dataclass(frozen=True, slots=True)
+class FinalTraining:
+    training: Iterator[tuple[FeatureVector, int]]
+    rows: int
+    positives: int
+    snapshots: int
+
+
+def read_final_training(source: Path) -> FinalTraining:
+    """Refit once across the whole verified panel, including the last validation date."""
+    snapshots, _ = _verified(source, model_rows=True, refit=True)
+    ordered = tuple(snapshots.values())
+    rows = sum(len(snap.labels) for snap in ordered)
+    positives = sum(snap.positives for snap in ordered)
+    _require(0 < positives < rows, "Both classes are required for refitting")
+    return FinalTraining(_training(ordered), rows, positives, len(ordered))
