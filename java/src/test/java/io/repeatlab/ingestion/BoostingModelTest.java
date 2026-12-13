@@ -18,7 +18,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class BoostingModelTest {
-    private static ObjectNode model() throws Exception {
+    static ObjectNode model() throws Exception {
         var trees = new ArrayList<List<Map<String, Object>>>();
         trees.add(List.of(
                 Json.object("feature", 2, "threshold", 0.335, "missing_left", true, "left", 1, "right", 2),

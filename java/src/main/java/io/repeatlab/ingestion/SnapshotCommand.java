@@ -2,6 +2,7 @@ package io.repeatlab.ingestion;
 
 import java.io.IOException;
 import java.io.PrintStream;
+import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.DateTimeException;
@@ -70,7 +71,10 @@ final class SnapshotCommand {
             try {
                 raw.rows(row -> ledger.add(row, raw.dateSystem));
             } finally { raw.releaseSnapshot(); }
-            long customers = ledger.write(stage.resolve(ROWS));
+            long customers;
+            try (var writer = Files.newBufferedWriter(stage.resolve(ROWS))) {
+                customers = ledger.write(writer);
+            }
             stageName = "publication";
             var counts = Json.object("customers", customers, "undated_rows", ledger.undated,
                     "dated_rows_without_invoice", ledger.noInvoice,
@@ -99,6 +103,20 @@ final class SnapshotCommand {
             } catch (IOException diagnostic) { err.println("SNAPSHOT_FAILED: cleanup or failure diagnostics incomplete"); }
             return 1;
         }
+    }
+
+    /** Append only complete outcomes, after the caller has verified the entire prediction batch. */
+    static Map<String, Object> writeOutcomes(RawDataset raw, CleaningPolicy policy, LocalDateTime time,
+                                              LocalDateTime until, Writer writer) throws IOException {
+        int horizon = DevelopmentCalendar.HORIZON_DAYS;
+        var window = new Window(time, until, time.plusDays(horizon), 180, horizon);
+        StrictJson.require(window.complete(), "Incomplete outcome horizon");
+        var ledger = new Ledger(window, policy);
+        raw.rows(row -> ledger.add(row, raw.dateSystem));
+        long customers = ledger.write(writer);
+        return Json.object("snapshot_time", format(time), "label_end", format(window.end), "customers", customers,
+                "undated_rows", ledger.undated, "dated_rows_without_invoice", ledger.noInvoice,
+                "quarantined_history_invoices", ledger.invalidHistory, "quarantined_target_invoices", ledger.invalidTarget);
     }
 
     private static String format(LocalDateTime time) {
@@ -131,7 +149,7 @@ final class SnapshotCommand {
             ledger.computeIfAbsent(event.invoice(), ignored -> new InvoiceState()).add(event, policy);
         }
 
-        long write(Path destination) throws IOException {
+        long write(Writer writer) throws IOException {
             var buyers = new TreeMap<String, Long>(OrdersDataset.CODEPOINT);
             for (InvoiceState invoice : history.values()) {
                 if (invoice.invalid || !invoice.conflicts.isEmpty()) { invalidHistory++; continue; }
@@ -148,13 +166,11 @@ final class SnapshotCommand {
                     targetBuyers.add(invoice.customer);
                 }
             }
-            try (var writer = Files.newBufferedWriter(destination)) {
-                for (var buyer : buyers.entrySet()) {
-                    Integer label = window.complete() ? Integer.valueOf(targetBuyers.contains(buyer.getKey()) ? 1 : 0) : null;
-                    Json.line(writer, Json.object("customer_id", buyer.getKey(), "snapshot_time", format(window.time),
-                            "label_end", format(window.end), "history_order_count", buyer.getValue(),
-                            "label", label, "status", window.complete() ? "complete" : "censored"));
-                }
+            for (var buyer : buyers.entrySet()) {
+                Integer label = window.complete() ? Integer.valueOf(targetBuyers.contains(buyer.getKey()) ? 1 : 0) : null;
+                Json.line(writer, Json.object("customer_id", buyer.getKey(), "snapshot_time", format(window.time),
+                        "label_end", format(window.end), "history_order_count", buyer.getValue(),
+                        "label", label, "status", window.complete() ? "complete" : "censored"));
             }
             return buyers.size();
         }
