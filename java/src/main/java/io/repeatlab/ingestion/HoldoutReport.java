@@ -26,14 +26,18 @@ final class HoldoutReport {
             letter-spacing:-.04em;line-height:1.12;margin:.6rem 0}h2{margin:2rem 0 .6rem}small,figcaption{color:#415772}
             header{border-top:5px solid #176a65;padding-top:1rem}strong{color:#096158}
             section{overflow:auto;background:white;border-radius:10px}table{width:100%;border-collapse:collapse;
-            text-align:right;white-space:nowrap}th,td{padding:.55rem .85rem;border-bottom:1px solid #dae1e3}
+            text-align:right;white-space:nowrap}th,td{padding:.55rem .55rem;font-size:.92rem;border-bottom:1px solid #dae1e3}
             th:first-child,td:first-child{text-align:left}thead{background:#193248;color:white}
             .primary{background:#e2f3ed}.notice{padding:.65rem;background:#fff0d1;border-left:4px solid #ad6119}
             .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(225px,1fr));gap:1rem}
             figure,article{margin:0;background:white;border-radius:10px;padding:1rem}article b{display:block;
             font-size:1.6rem;color:#095c54}svg{width:100%;max-height:270px;display:block}svg text{font-size:12px;fill:#415772}
+            @media screen and (max-width:980px){
+            thead{display:none}tbody,table,tr,th{display:block}tr{padding:.5rem}th{color:#095c54}
+            td{display:flex;justify-content:space-between;white-space:normal;gap:.5rem}
+            td:before{content:attr(data-label);text-align:left;color:#415772}}
             @media print{body{padding:0;font-size:10pt}section,figure,article{break-inside:avoid}h2{break-after:avoid}
-            thead{color:#192f45}th,td{padding:.3rem}.grid{grid-template-columns:repeat(3,1fr)}}
+            thead{color:#192f45}th,td{padding:.2rem;font-size:8pt;white-space:normal}.grid{grid-template-columns:repeat(3,1fr)}}
             </style><main><header><strong>RepeatLab · Финальная проверка</strong>
             <h1>Повторная покупка за 30 дней</h1>
             <p>B3 — зафиксированный бустинг. B1 упорядочивает покупателей по давности заказа.
@@ -68,19 +72,19 @@ final class HoldoutReport {
                 StrictJson.integer(fold.get("models").get(model).get("prediction_rows"), n, n);
         }
         var html = new StringBuilder(HEAD);
-        html.append("<p>Модель зафиксирована ").append(frozen.get("freeze_time").textValue())
-                .append(". В каждой дате участвуют покупатели с известным ID и покупкой за предыдущие 180 дней.</p>");
+        html.append("<p>Модель зафиксирована ").append(date(frozen.get("freeze_time")))
+                .append(". На каждую дату отобраны покупатели с известным ID и покупкой за предыдущие 180 дней.</p>");
         if (status.equals("quarantined"))
-            html.append("<p class=notice>В исходных данных или обучении есть карантин. См. паспорта запусков.</p>");
+            html.append("<p class=notice>В исходных данных или обучении есть карантин. Подробности в паспортах запусков.</p>");
         for (var snap : frozen.get("snapshots")) {
             if (snap.get("history_coverage").size() < 4)
-                html.append("<p class=notice>Неполная история на ").append(snap.get("snapshot_time").textValue())
+                html.append("<p class=notice>Неполная история на ").append(date(snap.get("snapshot_time")))
                         .append(". Полные окна в днях — ").append(snap.get("history_coverage")).append(".</p>");
         }
         comparisons(html, metrics);
         html.append("<h2>Средние по датам</h2>");
         table(html, metrics.get("macro"), true);
-        html.append("<p>Даты имеют одинаковый вес. В скобках указано число дат с определённой метрикой из трёх. ")
+        html.append("<p>Даты имеют одинаковый вес. Если доступны не все три даты, в скобках указано их число. ")
                 .append("Для B1 ошибки вероятностей неприменимы. Причины пропусков записаны в metrics.json.</p>");
         html.append("<h2>Калибровка B3</h2><p>По горизонтали — средняя вероятность, по вертикали — ")
                 .append("доля повторных покупок. Каждая точка соответствует непустому интервалу шириной 0,1. ")
@@ -88,12 +92,12 @@ final class HoldoutReport {
         for (var fold : folds) calibration(html, fold);
         html.append("</div><h2>Результаты по датам</h2>");
         for (var fold : folds) {
-            html.append("<h3>").append(fold.get("fold_id").textValue()).append("</h3><p>Покупка у ")
+            html.append("<h3>").append(date(fold.get("fold_id"))).append("</h3><p>Повторные покупки совершили ")
                     .append(fold.get("validation_positives")).append(" из ").append(fold.get("validation_rows"))
                     .append(" покупателей. Доля — ").append(value(fold.get("prevalence"))).append(".</p>");
             table(html, fold.get("models"), false);
         }
-        html.append("<p>В последних трёх колонках указаны Precision и Recall для верхней доли покупателей. ")
+        html.append("<p>AP — Average Precision. Для верхних 5, 10 и 20% покупателей показаны Precision и Recall. ")
                 .append("Квота округлена вверх, ничьи разрешены стабильным хешем ID.</p>")
                 .append("<small>Результаты описывают наблюдаемые покупки. По ним нельзя судить об эффекте рассылки ")
                 .append("или о доходе от неё. Модель не переобучалась и не выбиралась по этим датам.</small></main></html>");
@@ -111,9 +115,14 @@ final class HoldoutReport {
         }
         JsonNode interval = ap.get("bootstrap");
         html.append("<div class=grid><article>Разница AP · B3 − B1<b>").append(value(ap.get("mean_delta_ap")))
-                .append("</b><small>95% интервал от ").append(value(interval.get("lower"))).append(" до ")
-                .append(value(interval.get("upper"))).append("<br>Дат в сравнении — ")
-                .append(ap.get("comparable_dates").size()).append("</small></article>");
+                .append("</b><small>");
+        if (interval.get("lower").isNull() && interval.get("upper").isNull()) {
+            html.append("Для 95%-го интервала недостаточно данных");
+        } else {
+            html.append("95%-й интервал от ").append(value(interval.get("lower"))).append(" до ")
+                    .append(value(interval.get("upper")));
+        }
+        html.append("<br>Дат в сравнении — ").append(ap.get("comparable_dates").size()).append("</small></article>");
         for (var metric : List.of("log_loss", "brier")) {
             html.append("<article>").append(metric.equals("brier") ? "Brier score" : "Log loss")
                     .append(" · B0 − B3<b>").append(value(gains.get("mean_" + metric + "_gain")))
@@ -128,20 +137,29 @@ final class HoldoutReport {
     private static void table(StringBuilder html, JsonNode models, boolean mean) throws IOException {
         StrictJson.keys(models, "B0", "B1", "B3");
         html.append("<section><table><thead><tr><th>Модель</th><th>AP</th><th>ROC AUC</th><th>Log loss</th>")
-                .append("<th>Brier</th><th>5%</th><th>10%</th><th>20%</th></tr></thead><tbody>");
+                .append("<th>Brier</th><th>P / R · 5%</th><th>P / R · 10%</th><th>P / R · 20%</th></tr></thead><tbody>");
         for (String key : MODELS) {
             var model = models.get(key);
             html.append(key.equals("B3") ? "<tr class=primary>" : "<tr>").append("<th>").append(key).append("</th>");
-            for (String metric : METRICS)
-                html.append("<td>").append(metric(model.get("metrics").get(metric), mean)).append("</td>");
+            for (String metric : METRICS) {
+                String label = switch (metric) {
+                    case "average_precision" -> "AP";
+                    case "roc_auc" -> "ROC AUC";
+                    case "log_loss" -> "Log loss";
+                    default -> "Brier";
+                };
+                html.append("<td data-label='").append(label).append("'>")
+                        .append(metric(model.get("metrics").get(metric), mean)).append("</td>");
+            }
             var top = model.get("top");
             require(top.isArray() && top.size() == 3, "Missing quota results");
             int quota = 5;
             for (var group : top) {
                 StrictJson.integer(group.get("percent"), quota, quota);
-                quota *= 2;
-                html.append("<td>").append(metric(group.get("precision"), mean)).append(" / ")
+                html.append("<td data-label='P / R · ").append(quota).append("%'>")
+                        .append(metric(group.get("precision"), mean)).append(" / ")
                         .append(metric(group.get("recall"), mean)).append("</td>");
+                quota *= 2;
             }
             html.append("</tr>");
         }
@@ -152,13 +170,13 @@ final class HoldoutReport {
         if (!mean) return value(metric.get("value"));
         long defined = StrictJson.integer(metric.get("defined_folds"), 0, 3);
         StrictJson.integer(metric.get("total_folds"), 3, 3);
-        return value(metric.get("mean")) + " (" + defined + ")";
+        return value(metric.get("mean")) + (defined == 3 ? "" : " (" + defined + ")");
     }
 
     private static void calibration(StringBuilder html, JsonNode fold) throws IOException {
         var bins = fold.at("/models/B3/reliability_bins");
         require(bins.isArray() && bins.size() == 10, "Invalid calibration bins");
-        html.append("<figure><figcaption>").append(fold.get("fold_id").textValue())
+        html.append("<figure><figcaption>").append(date(fold.get("fold_id")))
                 .append("</figcaption><svg viewBox='0 0 230 225' role='img' aria-label='Калибровка B3'>")
                 .append("<path d='M25 10V200H215' stroke='#58738c' fill='none'/>")
                 .append("<path d='M25 200L215 10' stroke='#7895a8' stroke-dasharray='4 4'/>")
@@ -179,6 +197,12 @@ final class HoldoutReport {
         require(total == fold.get("validation_rows").longValue()
                 && positives == fold.get("validation_positives").longValue(), "Calibration counts disagree");
         html.append("</svg></figure>");
+    }
+
+    private static String date(JsonNode value) throws IOException {
+        var time = HoldoutCalendar.time(value);
+        String day = time.toLocalDate().format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.uuuu"));
+        return "<time datetime='" + value.textValue() + "'>" + day + " " + time.toLocalTime() + "</time>";
     }
 
     private static double numeric(JsonNode value) throws IOException {

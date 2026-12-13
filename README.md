@@ -387,11 +387,11 @@ java -jar java/target/repeatlab-data.jar purchase-score --model model-run --mode
 
 Сначала зафиксируйте все прогнозы. Затем отдельным запуском сопоставьте их с исходами.
 Используйте доверенный SHA-256 файла `model.json`, сохранённый при обучении в
-`$modelVersion`. Для обоих запусков нужны один и тот же неизменённый каталог
+`$version`. Для обоих запусков нужны один и тот же неизменённый каталог
 `ingest`, одни правила очистки и разные новые каталоги результата.
 
 ```powershell
-java -jar java/target/repeatlab-data.jar purchase-freeze --input ingest-dir --config configs/cleaning.json --calendar configs/holdout-calendar.json --model model-run --model-version $modelVersion --output frozen-run
+java -jar java/target/repeatlab-data.jar purchase-freeze --input ingest-dir --config configs/cleaning.json --calendar configs/holdout-calendar.json --model model-run --model-version $version --output frozen-run
 ```
 
 Команда работает на Java без Python. В комплектном календаре история начинается
@@ -417,6 +417,8 @@ java -jar java/target/repeatlab-data.jar purchase-freeze --input ingest-dir --co
 $frozenVersion = (Get-FileHash frozen-run/manifest.json -Algorithm SHA256).Hash.ToLowerInvariant()
 ```
 
+Для оценки используйте Python из `uv sync --locked`. В Linux и macOS путь
+к интерпретатору обычно `.venv/bin/python`.
 Укажите подтверждённую границу наблюдения `--observed-until` (исключая её).
 Наличие последней покупки само по себе не подтверждает полноту выгрузки.
 Для комплектного календаря требуется наблюдение как минимум до 1 декабря.
