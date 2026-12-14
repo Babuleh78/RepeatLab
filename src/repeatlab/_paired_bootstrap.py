@@ -24,6 +24,14 @@ class PairedDate:
 
 
 @dataclass(frozen=True)
+class RankingDate:
+    fold_id: str
+    labels: dict[str, int]
+    reference: Sequence[Prediction]
+    candidate: Sequence[Prediction]
+
+
+@dataclass(frozen=True)
 class _Ranking:
     customers: NDArray[np.intp]
     labels: NDArray[np.int8]
@@ -56,24 +64,24 @@ class _Ranking:
 
 @dataclass(frozen=True)
 class _Pair:
-    b2: _Ranking
-    b3: _Ranking
+    reference: _Ranking
+    candidate: _Ranking
     positive_customers: NDArray[np.intp]
 
     def difference(self, weights: NDArray[np.intp]) -> float | None:
         positives = int(weights[self.positive_customers].sum())
         if not positives:
             return None
-        return self.b3.ap(weights, positives) - self.b2.ap(weights, positives)
+        return self.candidate.ap(weights, positives) - self.reference.ap(weights, positives)
 
 
-def _comparable(fold: PairedDate) -> bool:
-    for rows in (fold.b2, fold.b3):
+def _comparable(fold: RankingDate) -> bool:
+    for rows in (fold.reference, fold.candidate):
         if rows and (
             len(rows) != len(fold.labels) or {p.customer_id for p in rows} != fold.labels.keys()
         ):
             raise ValueError("Inconsistent paired model keys")
-    return bool(fold.b2 and fold.b3 and any(fold.labels.values()))
+    return bool(fold.reference and fold.candidate and any(fold.labels.values()))
 
 
 def _mean_delta(pairs: Sequence[_Pair], weights: NDArray[np.intp]) -> float | None:
@@ -101,7 +109,46 @@ def _decision(
     return "B3_candidate", "criteria_met"
 
 
-def compare_ap(dates: Sequence[PairedDate]) -> dict[str, object]:
+@dataclass(frozen=True)
+class APInterval:
+    mean_delta_ap: float | None
+    comparable_dates: list[str]
+    total_dates: int
+    lower: float | None
+    upper: float | None
+    defined: int
+    customers: int
+
+    def report(self, reference: str) -> dict[str, object]:
+        undefined_reason = None
+        if not self.comparable_dates:
+            undefined_reason = "no_comparable_dates"
+        elif self.defined < _REPLICATES:
+            undefined_reason = "no_positive_weight_on_a_date"
+        return {
+            "candidate": "B3",
+            "reference": reference,
+            "mean_delta_ap": self.mean_delta_ap,
+            "comparable_dates": self.comparable_dates,
+            "total_dates": self.total_dates,
+            "bootstrap": {
+                "unit": "customer",
+                "method": "paired_percentile",
+                "seed": _SEED,
+                "confidence_level": 0.95,
+                "requested": _REPLICATES,
+                "defined": self.defined,
+                "minimum_defined": ceil(0.95 * _REPLICATES),
+                "undefined": _REPLICATES - self.defined,
+                "undefined_reason": undefined_reason,
+                "customers": self.customers,
+                "lower": self.lower,
+                "upper": self.upper,
+            },
+        }
+
+
+def ap_interval(dates: Sequence[RankingDate]) -> APInterval:
     """Keep the original comparable dates fixed in every draw and resample whole customers."""
     if len({fold.fold_id for fold in dates}) != len(dates):
         raise ValueError("Duplicate comparison date")
@@ -110,8 +157,8 @@ def compare_ap(dates: Sequence[PairedDate]) -> dict[str, object]:
     indexes = {customer: i for i, customer in enumerate(customers)}
     pairs = [
         _Pair(
-            _Ranking.prepare(fold.b2, fold.labels, indexes),
-            _Ranking.prepare(fold.b3, fold.labels, indexes),
+            _Ranking.prepare(fold.reference, fold.labels, indexes),
+            _Ranking.prepare(fold.candidate, fold.labels, indexes),
             np.array([indexes[c] for c, label in fold.labels.items() if label], dtype=np.intp),
         )
         for fold in folds
@@ -131,34 +178,23 @@ def compare_ap(dates: Sequence[PairedDate]) -> dict[str, object]:
     if len(replicates) >= minimum_defined:
         low, high = np.quantile(replicates, [0.025, 0.975], method="linear")
         lower, upper = float(low), float(high)
-    decision, reason = _decision(len(dates), len(folds), observed, lower)
-    undefined_reason = None
-    if not pairs:
-        undefined_reason = "no_comparable_dates"
-    elif len(replicates) < _REPLICATES:
-        undefined_reason = "no_positive_weight_on_a_date"
+    return APInterval(
+        observed, [fold.fold_id for fold in folds], len(dates), lower, upper, len(replicates), n
+    )
+
+
+def compare_ap(dates: Sequence[PairedDate]) -> dict[str, object]:
+    """Apply the development selection policy only to the B3 versus B2 experiment."""
+    interval = ap_interval(
+        [RankingDate(fold.fold_id, fold.labels, fold.b2, fold.b3) for fold in dates]
+    )
+    decision, reason = _decision(
+        len(dates), len(interval.comparable_dates), interval.mean_delta_ap, interval.lower
+    )
     return {
-        "candidate": "B3",
-        "reference": "B2",
-        "mean_delta_ap": observed,
-        "comparable_dates": [fold.fold_id for fold in folds],
-        "total_dates": len(dates),
+        **interval.report("B2"),
         "required_dates": _REQUIRED_DATES,
         "minimum_mean_delta_ap": _GAIN,
         "decision": decision,
         "reason": reason,
-        "bootstrap": {
-            "unit": "customer",
-            "method": "paired_percentile",
-            "seed": _SEED,
-            "confidence_level": 0.95,
-            "requested": _REPLICATES,
-            "defined": len(replicates),
-            "minimum_defined": minimum_defined,
-            "undefined": _REPLICATES - len(replicates),
-            "undefined_reason": undefined_reason,
-            "customers": n,
-            "lower": lower,
-            "upper": upper,
-        },
     }

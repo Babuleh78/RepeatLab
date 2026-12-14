@@ -58,25 +58,12 @@ final class ActivityFeaturesCommand {
             stageName = "sql";
             ActivityAnalytics.Result features = ActivityAnalytics.run(history, cutoff, stage);
             stageName = "publication";
-            boolean withErrors = history.undatedRows() > 0 || history.missingInvoiceRows() > 0
-                    || history.quarantinedInvoices() > 0;
-            var counts = Json.object("customers", features.rows(), "eligible_orders", history.purchases().size(),
-                    "undated_rows", history.undatedRows(), "dated_rows_without_invoice", history.missingInvoiceRows(),
-                    "quarantined_history_invoices", history.quarantinedInvoices());
-            var hashes = Map.of(OUTPUT_FILE, Json.hash(stage.resolve(OUTPUT_FILE)));
-            var manifest = Json.object("schema", SCHEMA, "schema_version", 1, "policy_version", "event-time-v1",
-                    "feature_version", "activity-v1", "status", "completed", "data_status", withErrors ? "quarantined" : "ok",
-                    "input", raw.provenance(), "config_sha256", policy.hash(),
-                    "snapshot_time", DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(cutoff),
-                    "observed_from", DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(from),
-                    "complete_windows_days", history.completeWindows(), "feature_allowlist", ActivityAnalytics.FEATURES,
-                    "counts", counts, "engine", Json.object("name", "DuckDB", "version", features.engine()),
-                    "decimal_scale", features.scale(), "sql_sha256", features.sqlHashes(), "artifacts", hashes);
-            transaction.publish(List.of(OUTPUT_FILE), hashes, manifest,
+            var result = describe(raw, policy, from, cutoff, history, features, stage);
+            transaction.publish(List.of(OUTPUT_FILE), result.hashes(), result.manifest(),
                     Json.object("schema_version", 1, "status", "execution_finished", "started_at", started.toString(),
                             "finished_at", Instant.now().toString()));
             out.println("Completed: " + features.rows() + " customers");
-            return withErrors ? 2 : 0;
+            return result.withErrors() ? 2 : 0;
         } catch (Exception | LinkageError failure) {
             var fatal = Json.object("schema_version", 1, "status", "failed", "code", "ACTIVITY_FEATURES_FAILED",
                     "stage", stageName, "error_type", failure.getClass().getSimpleName(),
@@ -89,5 +76,26 @@ final class ActivityFeaturesCommand {
             }
             return 1;
         }
+    }
+
+    record Snapshot(Map<String, String> hashes, Map<String, Object> manifest, boolean withErrors) {}
+
+    static Snapshot describe(RawDataset raw, CleaningPolicy policy, LocalDateTime from, LocalDateTime cutoff,
+                             ActivityHistory history, ActivityAnalytics.Result features, Path stage) throws IOException {
+        boolean withErrors = history.undatedRows() > 0 || history.missingInvoiceRows() > 0
+                || history.quarantinedInvoices() > 0;
+        var counts = Json.object("customers", features.rows(), "eligible_orders", history.purchases().size(),
+                "undated_rows", history.undatedRows(), "dated_rows_without_invoice", history.missingInvoiceRows(),
+                "quarantined_history_invoices", history.quarantinedInvoices());
+        var hashes = Map.of(OUTPUT_FILE, Json.hash(stage.resolve(OUTPUT_FILE)));
+        var manifest = Json.object("schema", SCHEMA, "schema_version", 1, "policy_version", "event-time-v1",
+                "feature_version", "activity-v1", "status", "completed", "data_status", withErrors ? "quarantined" : "ok",
+                "input", raw.provenance(), "config_sha256", policy.hash(),
+                "snapshot_time", DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(cutoff),
+                "observed_from", DateTimeFormatter.ISO_LOCAL_DATE_TIME.format(from),
+                "complete_windows_days", history.completeWindows(), "feature_allowlist", ActivityAnalytics.FEATURES,
+                "counts", counts, "engine", Json.object("name", "DuckDB", "version", features.engine()),
+                "decimal_scale", features.scale(), "sql_sha256", features.sqlHashes(), "artifacts", hashes);
+        return new Snapshot(hashes, manifest, withErrors);
     }
 }
