@@ -184,7 +184,14 @@ def test_shipped_calendar_requires_all_three_complete_outcomes(
     assert manifest["observed_from"] == "2009-12-01T00:00:00"
     assert manifest["snapshot_times"] == dates
     predictions = keyed(records(batch / "predictions.jsonl"))
-    assert set(predictions) == {(day, buyer) for day in dates for buyer in (A, B)}
+    assert {key: row["b1_score"] for key, row in predictions.items()} == {
+        (sep, A): -1,
+        (sep, B): -1,
+        (oct_, A): -30,
+        (oct_, B): -31,
+        (nov, A): -1,
+        (nov, B): -31,
+    }
     for row in predictions.values():
         assert row["history_coverage"] == [7, 30, 90, 180] and row["p_purchase"] == 0.5
 
@@ -200,8 +207,13 @@ def test_shipped_calendar_requires_all_three_complete_outcomes(
         assert row["status"] == "complete" and row["label_end"] == ends[key[0]]
         assert row["label"] == int(key in {(sep, A), (oct_, B), (nov, A)})
     metrics = document(output / "metrics.json")
-    assert metrics["comparison"]["comparable_dates"] == dates
-    assert metrics["probability_gains"]["comparable_dates"] == dates
+    ranking, gains = metrics["comparison"], metrics["probability_gains"]
+    assert ranking["comparable_dates"] == gains["comparable_dates"] == dates
+    assert (ranking["candidate"], ranking["reference"]) == ("B3", "B1")
+    assert (gains["candidate"], gains["reference"]) == ("B3", "B0")
+    # B1 ranks the buyer first only in November. B3 always ties at 0.5.
+    assert ranking["mean_delta_ap"] == pytest.approx(-1 / 6)
+    assert gains["mean_brier_gain"] == pytest.approx((171 / 450 - 0.5) ** 2)
 
 
 def test_freeze_respects_history_and_matches_single_date_scoring(
