@@ -1,5 +1,6 @@
 """Exercise prediction freezing and delayed evaluation through the packaged Java CLI."""
 
+import hashlib
 import json
 import shutil
 import sys
@@ -13,6 +14,9 @@ from test_java_analytics import records
 from test_java_analytics_report import WORKBOOK, cli, ingest
 from test_java_cohorts import document, sha256
 from test_java_development_dataset import LABEL_FIELDS, keyed
+from test_java_ingestion import ROOT
+
+from repeatlab.cleaning import _canonical
 
 trained = training.trained
 START = "2023-01-01T00:00:00"
@@ -71,13 +75,15 @@ def _freeze(
     expected: int,
     *,
     dates: tuple[str, ...] = DATES,
+    calendar: Path | None = None,
     version: str | None = None,
 ) -> None:
-    calendar = output.parent / "calendar.json"
-    calendar.write_text(
-        json.dumps({"schema_version": 1, "observed_from": START, "snapshot_times": dates}),
-        encoding="utf-8",
-    )
+    if calendar is None:
+        calendar = output.parent / "calendar.json"
+        calendar.write_text(
+            json.dumps({"schema_version": 1, "observed_from": START, "snapshot_times": dates}),
+            encoding="utf-8",
+        )
     _run(
         "purchase-freeze",
         raw,
@@ -131,6 +137,83 @@ def frozen(trained: training.Trained, raw: Path, tmp_path_factory: pytest.TempPa
     _freeze(trained.model, raw, output, 0)
     assert _hashes(trained.model) == before
     return output
+
+
+def _constant_model(template: Path, model: Path, config: Path) -> None:
+    # Reuse the synthetic export schema only. Zero margins give p = 0.5 on every date.
+    model.mkdir()
+    payload = document(template / "model.json")
+    manifest = document(template / "manifest.json")
+    for metadata in (payload, manifest):
+        metadata.update(
+            training_cutoff="2011-07-01T00:00:00",
+            freeze_time="2011-08-01T00:00:00",
+            config_sha256=hashlib.sha256(_canonical(document(config))).hexdigest(),
+        )
+    payload.update(baseline=0.0, trees=[[{"value": 0.0}] for _ in payload["trees"]])
+    path = model / "model.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    manifest["model_version"] = manifest["artifacts"]["model.json"] = sha256(path)
+    (model / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_shipped_calendar_requires_all_three_complete_outcomes(
+    trained: training.Trained, tmp_path: Path
+) -> None:
+    sep, oct_, nov, dec = (f"2011-{month:02d}-01T00:00:00" for month in range(9, 13))
+    dates = [sep, oct_, nov]
+    early = "2011-11-30T23:59:59.999999"
+    raw = ingest(
+        tmp_path,
+        [
+            ("OPEN-A", "P", "1", "2011-08-31", "1", A),
+            ("OPEN-B", "P", "1", "2011-08-31", "1", B),
+            ("SEPTEMBER", "P", "1", sep, "1", A),
+            ("OCTOBER", "P", "1", oct_, "1", B),
+            ("OCT-END", "P", "1", "2011-10-31", "1", A),
+            ("LAST", "P", "1", early, "1", A),
+            ("OUTSIDE", "P", "1", dec, "1", B),
+        ],
+    )
+    config = shutil.copyfile(ROOT / "configs/cleaning.json", tmp_path / "config.json")
+    model, batch, output = tmp_path / "model", tmp_path / "batch", tmp_path / "evaluation"
+    _constant_model(trained.model, model, config)
+    _freeze(model, raw, batch, 0, calendar=ROOT / "configs/holdout-calendar.json")
+    pin = sha256(batch / "manifest.json")
+    manifest = document(batch / "manifest.json")
+    assert manifest["observed_from"] == "2009-12-01T00:00:00"
+    assert manifest["snapshot_times"] == dates
+    predictions = keyed(records(batch / "predictions.jsonl"))
+    assert {key: row["b1_score"] for key, row in predictions.items()} == {
+        (sep, A): -1,
+        (sep, B): -1,
+        (oct_, A): -30,
+        (oct_, B): -31,
+        (nov, A): -1,
+        (nov, B): -31,
+    }
+    for row in predictions.values():
+        assert row["history_coverage"] == [7, 30, 90, 180] and row["p_purchase"] == 0.5
+
+    _evaluate(raw, batch, tmp_path / "early", 1, until=early, version=pin)
+    _evaluate(raw, batch, output, 0, until=dec, version=pin)
+    result = document(output / "manifest.json")
+    assert result["frozen_version"] == pin and result["observed_until"] == dec
+    assert result["predictions_sha256"] == sha256(batch / "predictions.jsonl")
+    labels = keyed(records(output / "labels.jsonl"))
+    assert labels.keys() == predictions.keys()
+    ends = {sep: oct_, oct_: "2011-10-31T00:00:00", nov: dec}
+    for key, row in labels.items():
+        assert row["status"] == "complete" and row["label_end"] == ends[key[0]]
+        assert row["label"] == int(key in {(sep, A), (oct_, B), (nov, A)})
+    metrics = document(output / "metrics.json")
+    ranking, gains = metrics["comparison"], metrics["probability_gains"]
+    assert ranking["comparable_dates"] == gains["comparable_dates"] == dates
+    assert (ranking["candidate"], ranking["reference"]) == ("B3", "B1")
+    assert (gains["candidate"], gains["reference"]) == ("B3", "B0")
+    # B1 ranks the buyer first only in November. B3 always ties at 0.5.
+    assert ranking["mean_delta_ap"] == pytest.approx(-1 / 6)
+    assert gains["mean_brier_gain"] == pytest.approx((171 / 450 - 0.5) ** 2)
 
 
 def test_freeze_respects_history_and_matches_single_date_scoring(
