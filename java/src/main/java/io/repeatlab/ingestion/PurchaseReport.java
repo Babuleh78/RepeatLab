@@ -35,11 +35,12 @@ final class PurchaseReport {
         for (var entry : runs.document("experiments", "experiments.json").get("experiments"))
             decisions.add(Json.object("id", entry.get("id"), "decision", entry.get("decision")));
 
-        var development = summary(runs.document("boosting", "metrics.json"), List.of("B0", "B1", "B2", "B3"), null);
+        var development = summary(runs.document("boosting", "metrics.json"), List.of("B0", "B1", "B2", "B3"));
         development.put("snapshot_count", panel.at("/calendar/snapshot_times").size());
-        var calibration = summary(runs.document("calibration", "metrics.json"), List.of("B3", "B3_calibrated"), null);
+        var calibration = summary(runs.document("calibration", "metrics.json"), List.of("B3", "B3_calibrated"));
         calibration.put("calibration_time", runs.manifest("calibration").get("calibration_time"));
-        var result = summary(runs.document("holdout", "metrics.json"), List.of("B0", "B1", "B3"), holdout.get("outcomes"));
+        var result = summary(runs.document("holdout", "metrics.json"), List.of("B0", "B1", "B3"),
+                holdout.get("outcomes"), runs.manifest("frozen").get("snapshots"));
         result.put("observed_until", holdout.get("observed_until"));
         var model = Json.object("model", "B3", "calibrated", false, "training_cutoff", training.get("training_cutoff"),
                 "freeze_time", training.get("freeze_time"), "training_snapshots", count(training, "training_snapshots"),

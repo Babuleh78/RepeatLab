@@ -40,6 +40,19 @@ final class PurchaseReportMetrics {
         return group.path(key.equals("precision_at_10") ? "precision" : "recall");
     }
 
+    // For a constant score every buyer ties. AP is prevalence whenever a positive exists.
+    private static void baseline(JsonNode fold, JsonNode model) throws IOException {
+        long rows = count(fold, "validation_rows"), hits = count(fold, "validation_positives");
+        long train = count(fold, "train_rows");
+        long positives = StrictJson.integer(fold.get("train_positives"), 1, train - 1);
+        double p = (double) positives / train;
+        double rate = (double) hits / rows;
+        check(model.at("/metrics/average_precision/value"), hits == 0 ? null : rate);
+        check(model.at("/metrics/roc_auc/value"), hits == 0 || hits == rows ? null : 0.5);
+        check(model.at("/metrics/brier_score/value"), rate * (1 - p) * (1 - p) + (1 - rate) * p * p);
+        check(model.at("/metrics/log_loss/value"), -rate * Math.log(p) - (1 - rate) * Math.log1p(-p));
+    }
+
     private static void quota(JsonNode model, long rows, long positives, boolean available) throws IOException {
         var top = model.path("top");
         require(top.isArray() && top.size() == 3, INVALID);
@@ -76,7 +89,10 @@ final class PurchaseReportMetrics {
                 long n = count(fold, "validation_rows");
                 require(count(model, "prediction_rows") == (available ? n : 0), INVALID);
                 quota(model, n, count(fold, "validation_positives"), available);
-                if (dataset.has("probability_gains")) require(available == (n > 0), INVALID);
+                if (dataset.has("probability_gains")) {
+                    require(available == (n > 0), INVALID);
+                    if (available && name.equals("B0")) baseline(fold, model);
+                }
             }
             for (String key : List.of("average_precision", "roc_auc", "log_loss", "brier_score",
                     "precision_at_10", "recall_at_10")) {
@@ -115,7 +131,12 @@ final class PurchaseReportMetrics {
         return values.isEmpty() ? null : values.stream().mapToDouble(Double::doubleValue).average().orElseThrow();
     }
 
-    static Map<String, Object> summary(JsonNode dataset, List<String> names, JsonNode outcomes) throws IOException {
+    static Map<String, Object> summary(JsonNode dataset, List<String> names) throws IOException {
+        return summary(dataset, names, null, null);
+    }
+
+    static Map<String, Object> summary(JsonNode dataset, List<String> names, JsonNode outcomes,
+                                       JsonNode snapshots) throws IOException {
         JsonNode folds = dataset.path("folds");
         require(folds.isArray() && !folds.isEmpty(), INVALID);
         var dates = new ArrayList<Object>();
@@ -130,6 +151,9 @@ final class PurchaseReportMetrics {
                     "models", scores(dataset, fold, names));
             if (outcomes != null) {
                 var audit = outcomes.path(dates.size());
+                var snapshot = snapshots.path(dates.size());
+                row.put("history_coverage", snapshot.get("history_coverage"));
+                row.put("warnings", snapshot.get("warnings"));
                 equalText(audit, "snapshot_time", date);
                 require(count(audit, "customers") == rows, INVALID);
                 Double predicted = prediction(fold.at("/models/B3/reliability_bins"), rows, positives);

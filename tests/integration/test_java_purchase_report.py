@@ -171,6 +171,8 @@ def test_holdout_dates_match_predictions_and_saved_evaluation(example: Path) -> 
         assert (fold["validation_rows"], fold["validation_positives"]) == (n, hits)
         assert fold["prevalence"] == pytest.approx(hits / n)
         predicted = mean(row["p_purchase"] for row in scores if row["snapshot_time"] == date)
+        assert fold["history_coverage"] == [7, 30, 90, 180]
+        assert fold["warnings"] == []
         assert fold["mean_prediction"] == pytest.approx(predicted)
         assert fold["prediction_minus_prevalence"] == pytest.approx(predicted - hits / n)
         assert (
@@ -251,6 +253,39 @@ def test_invalid_or_incompatible_inputs_leave_only_a_diagnostic(
         marker.write_text(json.dumps(manifest), encoding="utf-8")
         options[folder] = copy
     _run(options, tmp_path / "rejected", 1)
+
+
+@pytest.mark.parametrize("change", ["empty", "customer", "label", "window", "constant_ap"])
+def test_rehashed_outcomes_must_match_the_frozen_batch(
+    example: Path, tmp_path: Path, change: str
+) -> None:
+    holdout = shutil.copytree(example / "holdout", tmp_path / "holdout")
+    if change == "constant_ap":
+        artifact = holdout / "metrics.json"
+        stats = document(artifact)
+        folds = stats["folds"]
+        folds[0]["models"]["B0"]["metrics"]["average_precision"]["value"] = 0.25
+        stats["macro"]["B0"]["metrics"]["average_precision"]["mean"] = mean(
+            fold["models"]["B0"]["metrics"]["average_precision"]["value"] for fold in folds
+        )
+        artifact.write_text(json.dumps(stats), encoding="utf-8")
+    else:
+        artifact = holdout / "labels.jsonl"
+        labels = records(artifact)
+        if change == "empty":
+            labels.clear()
+        elif change == "customer":
+            labels[0]["customer_id"] = MARKER + "-unmatched"
+        elif change == "label":
+            labels[0]["label"] = 1 - labels[0]["label"]
+        else:
+            labels[0]["label_end"] = DEC
+        artifact.write_text("".join(json.dumps(row) + "\n" for row in labels), encoding="utf-8")
+    marker = holdout / "manifest.json"
+    manifest = document(marker)
+    manifest["artifacts"][artifact.name] = sha256(artifact)
+    marker.write_text(json.dumps(manifest), encoding="utf-8")
+    _run({**_options(example), "holdout": holdout}, tmp_path / "rejected", 1)
 
 
 def test_missing_stage_argument_is_a_usage_error(example: Path, tmp_path: Path) -> None:

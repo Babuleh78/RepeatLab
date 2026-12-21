@@ -161,6 +161,9 @@ final class PurchaseReportHtml {
                     .append(count(fold, "train_rows")).append(" строк · купили ")
                     .append(count(fold, "validation_positives")).append(" из ").append(count(fold, "validation_rows"))
                     .append(" (").append(percent(fold.get("prevalence"))).append(")");
+            if (fold.has("history_coverage") && fold.get("history_coverage").size() < 4)
+                html.append("<p class=alert>Неполная история. Полностью наблюдаемые окна в днях — ")
+                        .append(fold.get("history_coverage")).append(".</p>");
             if (fold.has("mean_prediction"))
                 html.append("<br>Средний прогноз B3 — ").append(percent(fold.get("mean_prediction")))
                         .append(" · прогноз минус факт — ").append(gap(fold.get("prediction_minus_prevalence")))

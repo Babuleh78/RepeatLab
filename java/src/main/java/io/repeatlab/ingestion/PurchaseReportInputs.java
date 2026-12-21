@@ -15,6 +15,8 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.DoubleSummaryStatistics;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -109,7 +111,7 @@ final class PurchaseReportInputs {
                 require(Json.hash(copy).equals(hash), "Report input checksum mismatch: " + role);
                 docs.put(name, StrictJson.read(copy));
             } else {
-                // Rows and previous HTML pages are only streamed through SHA-256.
+                // Do not copy large or sensitive inputs into the temporary report directory.
                 require(Json.hash(path.resolve(name)).equals(hash), "Report input checksum mismatch: " + role);
             }
         }
@@ -506,5 +508,69 @@ final class PurchaseReportInputs {
         }
         require(quarantined(frozen) == warnings && quarantined(holdout) == (warnings || errors),
                 "Inconsistent final data status");
+        verifyPairs(frozen, outcomes, folds);
+    }
+
+    // Both producers emit dates in calendar order, then customers in Unicode code point order.
+    // Keep only the current pair and ten bin counters. No individual row is copied into the report.
+    private void verifyPairs(JsonNode frozen, JsonNode outcomes, JsonNode folds) throws IOException {
+        var forecastFile = sources.get("frozen").path().resolve("predictions.jsonl");
+        var labelFile = sources.get("holdout").path().resolve("labels.jsonl");
+        double baseline = (double) count(frozen, "training_positives") / count(frozen, "training_rows");
+        try (var forecasts = ArtifactFiles.reader(forecastFile); var labels = ArtifactFiles.reader(labelFile)) {
+            for (int i = 0; i < folds.size(); i++) {
+                var outcome = outcomes.get(i);
+                var snapshot = frozen.path("snapshots").get(i);
+                String date = StrictJson.text(outcome.get("snapshot_time"));
+                String end = StrictJson.text(outcome.get("label_end"));
+                String previous = null;
+                long rows = count(outcome, "customers");
+                long hits = 0;
+                long[] binHits = new long[10];
+                var bins = new DoubleSummaryStatistics[10];
+                Arrays.setAll(bins, index -> new DoubleSummaryStatistics());
+                for (long j = 0; j < rows; j++) {
+                    String scoreLine = forecasts.readLine(), labelLine = labels.readLine();
+                    require(scoreLine != null && labelLine != null, "Missing forecast or outcome");
+                    var score = StrictJson.parse(scoreLine);
+                    var label = StrictJson.parse(labelLine);
+                    String buyer = OrdersDataset.identifier(score.get("customer_id"));
+                    require(previous == null || OrdersDataset.CODEPOINT.compare(previous, buyer) < 0,
+                            "Incorrect forecast key order");
+                    previous = buyer;
+                    StrictJson.keys(label, "snapshot_time", "customer_id", "label_end", "history_order_count",
+                            "status", "label");
+                    equalText(score, "snapshot_time", date);
+                    equalText(label, "snapshot_time", date);
+                    equalText(label, "customer_id", buyer);
+                    equalText(label, "label_end", end);
+                    equalText(label, "status", "complete");
+                    StrictJson.integer(label.get("history_order_count"), 1, Long.MAX_VALUE);
+                    long y = StrictJson.integer(label.get("label"), 0, 1);
+                    hits += y;
+                    same(frozen, score, "model_version", "horizon_days");
+                    same(snapshot, score, "data_version", "history_coverage", "warnings");
+                    require(PurchaseReportMetrics.number(score.get("b0_probability"), 0, 1) == baseline,
+                            "Inconsistent baseline probability");
+                    double probability = PurchaseReportMetrics.number(score.get("p_purchase"), 0, 1);
+                    int bin = 0;
+                    while (bin < 9 && probability >= (bin + 1) / 10.0) bin++;
+                    bins[bin].accept(probability);
+                    binHits[bin] += y;
+                }
+                var fold = folds.get(i);
+                require(hits == count(fold, "validation_positives"), "Inconsistent outcome count");
+                var saved = fold.at("/models/B3/reliability_bins");
+                for (int k = 0; k < bins.length; k++) {
+                    var cell = saved.path(k);
+                    require(count(cell, "rows") == bins[k].getCount() && count(cell, "positives") == binHits[k],
+                            "Inconsistent forecast bin counts");
+                    if (bins[k].getCount() > 0) require(Math.abs(PurchaseReportMetrics.number(
+                            cell.get("mean_prediction"), 0, 1) - bins[k].getAverage()) < 1e-12,
+                            "Inconsistent forecast bin average");
+                }
+            }
+            require(forecasts.readLine() == null && labels.readLine() == null, "Unexpected forecast or outcome");
+        }
     }
 }
