@@ -389,9 +389,13 @@ java -jar java/target/repeatlab-data.jar purchase-score --model model-run --mode
 Используйте доверенный SHA-256 файла `model.json`, сохранённый при обучении в
 `$version`. Для обоих запусков нужны один и тот же неизменённый каталог
 `ingest`, одни правила очистки и разные новые каталоги результата.
+В примере прогнозы, контрольная сумма и отчёт остаются в локальном
+`data/processed/`. Для нового набора выберите новые имена всех трёх путей.
 
 ```powershell
-java -jar java/target/repeatlab-data.jar purchase-freeze --input ingest-dir --config configs/cleaning.json --calendar configs/holdout-calendar.json --model model-run --model-version $version --output frozen-run
+New-Item -ItemType Directory -Force data/processed | Out-Null
+java -jar java/target/repeatlab-data.jar purchase-freeze --input ingest-dir --config configs/cleaning.json --calendar configs/holdout-calendar.json --model model-run --model-version $version --output data/processed/frozen-run
+if ($LASTEXITCODE -notin 0, 2) { throw 'Прогнозы не зафиксированы' }
 ```
 
 Команда работает на Java без Python. В комплектном календаре история начинается
@@ -411,10 +415,12 @@ java -jar java/target/repeatlab-data.jar purchase-freeze --input ingest-dir --co
 
 После успешной фиксации сохраните хеш паспорта отдельно. Он связывает
 календарь, модель, входные данные и файл прогнозов. При оценке передайте
-именно сохранённое значение.
+именно сохранённое значение. Создайте файл один раз, до присоединения
+исходов. Пересчёт хеша перед оценкой скрыл бы замену паспорта.
 
 ```powershell
-$frozenVersion = (Get-FileHash frozen-run/manifest.json -Algorithm SHA256).Hash.ToLowerInvariant()
+$hash = (Get-FileHash data/processed/frozen-run/manifest.json -Algorithm SHA256 -ErrorAction Stop).Hash
+New-Item -ItemType File -Path data/processed/frozen.sha256 -Value $hash.ToLowerInvariant() -ErrorAction Stop | Out-Null
 ```
 
 Для оценки используйте Python из `uv sync --locked`. В Linux и macOS путь
@@ -424,7 +430,8 @@ $frozenVersion = (Get-FileHash frozen-run/manifest.json -Algorithm SHA256).Hash.
 Для комплектного календаря требуется наблюдение как минимум до 1 декабря.
 
 ```powershell
-java -jar java/target/repeatlab-data.jar purchase-holdout --input ingest-dir --config configs/cleaning.json --frozen frozen-run --frozen-version $frozenVersion --observed-until 2011-12-01T00:00:00 --python .venv/Scripts/python.exe --output holdout-run
+$frozenVersion = (Get-Content -Raw data/processed/frozen.sha256 -ErrorAction Stop).Trim()
+java -jar java/target/repeatlab-data.jar purchase-holdout --input ingest-dir --config configs/cleaning.json --frozen data/processed/frozen-run --frozen-version $frozenVersion --observed-until 2011-12-01T00:00:00 --python .venv/Scripts/python.exe --output data/processed/holdout-run
 ```
 
 При недостаточном покрытии команда оставляет `fatal.json` без частичного
@@ -444,6 +451,12 @@ java -jar java/target/repeatlab-data.jar purchase-holdout --input ingest-dir --c
 и B1. В парном 95%-м интервале по покупателям все даты одного покупателя
 переносятся вместе (2 000 повторов, seed 42). Для вероятностей сравниваются
 log loss и Brier score B0 и B3. Положительные разницы означают выигрыш B3.
+В `metrics.json` проверьте `comparison.comparable_dates` и
+`probability_gains.comparable_dates` перед интерпретацией средних.
+При отсутствии положительных исходов на одной дате средняя разница AP
+описывает только оставшиеся сопоставимые даты. Интервал отражает
+неопределённость по покупателям в наблюдаемых месяцах и не гарантирует
+такой же выигрыш в следующем месяце.
 Ни обучение, ни повторный выбор модели на этих результатах не выполняются.
 Доли в верхних 5/10/20% описывают концентрацию покупок, причинный эффект
 коммуникации по ним определить нельзя.
