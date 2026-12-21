@@ -27,6 +27,7 @@ public final class Main {
                    java -jar repeatlab-data.jar purchase-train --input <development-dir> --experiments <journal-dir> --freeze-time <timestamp> --git-commit <generator-sha> --python <python-executable> --output <new-directory>
                    java -jar repeatlab-data.jar purchase-freeze --input <ingest-dir> --config <json> --calendar <json> --model <model-dir> --model-version <sha256> --output <new-directory>
                    java -jar repeatlab-data.jar purchase-holdout --input <ingest-dir> --config <json> --frozen <frozen-dir> --frozen-version <sha256> --observed-until <timestamp> --python <python-executable> --output <new-directory>
+                   java -jar repeatlab-data.jar purchase-report --analytics <analytics-dir> --input <development-dir> --boosting <boosting-dir> --calibration <calibration-dir> --segments <segments-dir> --experiments <journal-dir> --model <model-dir> --frozen <frozen-dir> --frozen-version <sha256> --holdout <holdout-dir> --output <new-directory>
                    java -jar repeatlab-data.jar purchase-score --model <model-dir> --model-version <sha256> --input <activity-features-dir> --output <new-directory>
                    java -jar repeatlab-data.jar purchase-experiments --input <development-dir> --boosting <boosting-dir> --calibration <calibration-dir> --segments <segments-dir> --python <python-executable> --git-commit <generator-sha> --output <new-directory>
                    java -jar repeatlab-data.jar analytics-report --input <ingest-dir> --config <json> --observed-from <timestamp> --observed-until <timestamp> --source synthetic|uci-online-retail-ii --retrieved-on <YYYY-MM-DD> --output <new-directory>
@@ -54,6 +55,11 @@ public final class Main {
         }
         if (args.length > 0 && (args[0].equals("purchase-train") || args[0].equals("purchase-score"))) {
             int result = PurchaseModelCommand.run(args, out, err);
+            if (result == 64) err.print(HELP);
+            return result;
+        }
+        if (args.length > 0 && args[0].equals("purchase-report")) {
+            int result = PurchaseReportCommand.run(args, out, err);
             if (result == 64) err.print(HELP);
             return result;
         }

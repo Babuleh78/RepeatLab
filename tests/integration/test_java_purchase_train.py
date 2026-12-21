@@ -3,6 +3,7 @@
 import json
 import shutil
 import sys
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -26,7 +27,13 @@ COMMIT = "abcd" * 10
 MARKER = "private-test-marker"
 
 
-def _evidence(root: Path, *, weak_year: int) -> tuple[Path, Path]:
+def _evidence(
+    root: Path,
+    *,
+    weak_year: int,
+    extra_rows: Iterable[tuple[str, str, str, str, str, str]] = (),
+    commit: str = COMMIT,
+) -> tuple[Path, Path]:
     # Separate annual cohorts avoid history overlap. Only the middle price group
     # returns often. A weak signal in the calibration cohort flattens the sigmoid.
     rows = []
@@ -41,6 +48,7 @@ def _evidence(root: Path, *, weak_year: int) -> tuple[Path, Path]:
                 rows.append((invoice, "P", "1", f"{year - 1}-12-31", str(price), buyer))
                 if i < hits:
                     rows.append((invoice + "B", "P", "1", f"{year}-01-05", str(price), buyer))
+    rows.extend(extra_rows)
     raw = ingest(root, rows)
     config = calendar(
         root / "dates.json",
@@ -65,6 +73,7 @@ def _evidence(root: Path, *, weak_year: int) -> tuple[Path, Path]:
         },
         log,
         0,
+        commit,
     )
     return runs.panel, log
 
@@ -90,7 +99,15 @@ def _check(output: Path, code: int, expected: int, diagnostics: str) -> None:
         assert document(output / "fatal.json")["status"] == "failed"
 
 
-def _train(panel: Path, log: Path, output: Path, expected: int, freeze: str = FREEZE) -> None:
+def _train(
+    panel: Path,
+    log: Path,
+    output: Path,
+    expected: int,
+    freeze: str = FREEZE,
+    *,
+    commit: str = COMMIT,
+) -> None:
     result = cli(
         "purchase-train",
         "--input",
@@ -100,7 +117,7 @@ def _train(panel: Path, log: Path, output: Path, expected: int, freeze: str = FR
         "--freeze-time",
         freeze,
         "--git-commit",
-        COMMIT,
+        commit,
         "--python",
         sys.executable,
         "--output",
